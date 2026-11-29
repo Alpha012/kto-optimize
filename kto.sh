@@ -7,7 +7,7 @@ IFS=$'\n\t'
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 KTO_RAW_BASE="${KTO_RAW_BASE:-https://raw.githubusercontent.com/Alpha012/kto-optimize/main}"
 SCRIPT_VERSION="1.4.8.8"
-SCRIPT_BUILD="v356"
+SCRIPT_BUILD="v357"
 NODE_PORT="${KTO_NODE_PORT:-1488}"
 PANEL_IP="${KTO_PANEL_IP:-64.188.91.72}"
 WARP_INSTALL_URL="${KTO_WARP_INSTALL_URL:-https://raw.githubusercontent.com/tagashi666/vps-warp/main/warp_install.sh}"
@@ -46,6 +46,7 @@ TORRENT_GUARD_STATUS="/run/kto-torrent-guard/status.json"
 CLEANUP_MANAGER="/usr/local/sbin/kto-server-cleanup"
 SSH_PASSWORD_MANAGER="/usr/local/sbin/kto-ssh-password"
 RETURN_ROOT_MANAGER="/usr/local/sbin/kto-return-root"
+SSH_PORT_KEY_MANAGER="/usr/local/sbin/kto-ssh-port-key"
 KTO_SSH_PASSWORD_MODE_FILE="/etc/kto-ssh-password.enabled"
 REMNA_DIR="/opt/remnawave"
 REMNA_CONTAINER="remnanode"
@@ -1570,12 +1571,14 @@ settings_menu() {
             "Очистка диска"
             "SSH: включить пароль root (ключи сохранить)"
             "Возвращение root"
+            "SSH: сменить порт + вход по ключу"
         )
         actions=(
             "system-check"
             "disk-clean"
             "ssh-password"
             "return-root"
+            "ssh-port-key"
         )
         if [[ "$MACHINE_MODE" == "panel" ]]; then
             labels+=("Удалить HAProxy / Nginx / Docker")
@@ -1603,6 +1606,10 @@ settings_menu() {
                 ;;
             return-root)
                 return_root_access || true
+                menu_pause
+                ;;
+            ssh-port-key)
+                configure_ssh_port_and_key || true
                 menu_pause
                 ;;
             server-cleanup)
@@ -5978,7 +5985,7 @@ ensure_haproxy_firewall_guard() {
     [[ -n "$listener_ports" ]] || return 0
 
     if "${SUDO[@]}" test -x "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null &&
-        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v356"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
+        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v357"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
         manager_current=1
     fi
     if "${SUDO[@]}" test -s "$HAPROXY_FIREWALL_UNIT" 2>/dev/null &&
@@ -5991,7 +5998,7 @@ ensure_haproxy_firewall_guard() {
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-KTO_HAPROXY_FIREWALL_BUILD="v356"
+KTO_HAPROXY_FIREWALL_BUILD="v357"
 CONFIG="${KTO_HAPROXY_CONFIG:-/etc/haproxy/haproxy.cfg}"
 
 command -v ufw >/dev/null 2>&1 || exit 0
@@ -14597,6 +14604,34 @@ return_root_access() {
         "$@"
 }
 
+configure_ssh_port_and_key() {
+    local caller_user
+    need_root
+    if ! command_exists python3 || ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))'; then
+        fail "Для смены SSH-порта и настройки входа по ключу нужен Python 3.8+."
+        return 1
+    fi
+    if [[ ! -f "${SCRIPT_DIR}/scripts/kto-ssh-port-key.py" ]] && ! command_exists curl; then
+        if ! "${SUDO[@]}" test -s "$SSH_PORT_KEY_MANAGER"; then
+            fail "Нет curl и локального мастера смены SSH-порта. Запусти из полного репозитория."
+            return 1
+        fi
+        warn "Использую локальный мастер смены SSH-порта"
+    elif ! install_asset_file scripts/kto-ssh-port-key.py "$SSH_PORT_KEY_MANAGER" 0755 bounded; then
+        "${SUDO[@]}" test -s "$SSH_PORT_KEY_MANAGER" || return 1
+        warn "Обновление не удалось; использую локальный мастер смены SSH-порта"
+    fi
+    "${SUDO[@]}" python3 -c 'import ast,sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' "$SSH_PORT_KEY_MANAGER" || return 1
+    caller_user="${SUDO_USER:-$(id -un 2>/dev/null || true)}"
+    "${SUDO[@]}" python3 "$SSH_PORT_KEY_MANAGER" \
+        --base-key "${KTO_ROOT_BASE_PUBLIC_KEY:-}" \
+        --connection "${SSH_CONNECTION:-}" \
+        --caller-user "$caller_user" \
+        --exclude-port "${NODE_PORT:-2222}" \
+        "$@" || return 1
+    install_ssh_firewall_guard || true
+}
+
 mobile443_lte_ports_from_routes() {
     local routes_file="$1"
     awk -F '\t' '$1 ~ /^[0-9]+$/ && $1 >= 1 && $1 <= 65535 { print $1 }' "$routes_file" 2>/dev/null |
@@ -16477,6 +16512,13 @@ main() {
             ensure_utf8_locale
             shift
             return_root_access "$@"
+            return
+            ;;
+        ssh-port-key|ssh-key-port|ssh-port|ssh-key|ssh-harden)
+            init_log
+            ensure_utf8_locale
+            shift
+            configure_ssh_port_and_key "$@"
             return
             ;;
         cleanup|server-cleanup|uninstall-proxies)
