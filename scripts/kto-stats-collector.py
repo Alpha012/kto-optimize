@@ -26,7 +26,7 @@ import uuid
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-COLLECTOR_BUILD = "v358"
+COLLECTOR_BUILD = "v359"
 CONFIG = os.environ.get("KTO_STATS_COLLECTOR_CONFIG", "/etc/kto-stats-collector.conf")
 
 
@@ -335,6 +335,9 @@ PROXY_MONITOR_ENABLED = str(cfg.get("KTO_COLLECTOR_PROXY_MONITOR_ENABLED", "1"))
 PROXY_BOT_TOKEN = str(cfg.get("KTO_COLLECTOR_PROXY_BOT_TOKEN", "") or "").strip()
 PROXY_CHAT_ID = str(cfg.get("KTO_COLLECTOR_PROXY_CHAT_ID", "") or "").strip()
 PROXY_THREAD_ID = str(cfg.get("KTO_COLLECTOR_PROXY_THREAD_ID", "") or "").strip()
+PROXY_BOT_POLLING = str(cfg.get("KTO_COLLECTOR_PROXY_BOT_POLLING", "1")).strip().lower() in (
+    "1", "yes", "true", "on", "enabled",
+)
 try:
     PROXY_POLL_SEC = int(cfg.get("KTO_COLLECTOR_PROXY_POLL_SEC", "60") or "60")
 except Exception:
@@ -375,6 +378,7 @@ STATS_OFF_FILE = os.path.join(STATE_DIR, "stats_off.json")
 ALERTS_OFF_FILE = os.path.join(STATE_DIR, "connection_alerts_off.json")
 REMNA_NODES_FILE = os.path.join(STATE_DIR, "remna_nodes.json")
 PROXY_STATE_FILE = os.path.join(STATE_DIR, "proxy_monitor.json")
+PROXY_OFFSET_FILE = os.path.join(STATE_DIR, "proxy_telegram_offset")
 IP_LIMIT_FILE = os.path.join(STATE_DIR, "ip_limit.json")
 IP_LIMIT_DB_FILE = os.path.join(STATE_DIR, "ip_limit.sqlite")
 NETWORK_RATE_DB_FILE = os.path.join(STATE_DIR, "network_rate.sqlite")
@@ -393,7 +397,7 @@ BL_GROUP_STATE = {"groups": {}, "pending": {}}
 STATS_OFF_STATE = {"nodes": {}}
 ALERTS_OFF_STATE = {"nodes": {}}
 REMNA_NODE_STATE = {"nodes": {}}
-PROXY_STATE = {"proxies": {}, "last_poll_at": 0}
+PROXY_STATE = {"proxies": {}, "last_poll_at": 0, "falls": {}}
 UPDATE_STATE = {"current": {}, "results": {}, "local": {}, "retry_tokens": {}, "pending": {}}
 IP_NOTE_STATE = {"notes": {}, "pending": {}}
 REMOTE_CONTROL_STATE = {"paused": False, "paused_at": 0, "paused_by": ""}
@@ -1499,16 +1503,37 @@ def load_proxy_state():
                 "last_ok_at": max(0, int(item.get("last_ok_at") or 0)),
                 "last_check_at": max(0, int(item.get("last_check_at") or 0)),
                 "latency_ms": max(0, int(item.get("latency_ms") or 0)),
+                "latency_sum_ms": max(0, int(item.get("latency_sum_ms") or 0)),
+                "latency_samples": max(0, int(item.get("latency_samples") or 0)),
+                "checks_date": str(item.get("checks_date") or "").strip()[:16],
+                "checks_ok_today": max(0, int(item.get("checks_ok_today") or 0)),
+                "checks_total_today": max(0, int(item.get("checks_total_today") or 0)),
                 "last_error": clean_display_text(item.get("last_error") or "")[:240],
                 "alerted_status": str(item.get("alerted_status") or "").strip().lower()[:16],
                 "alerted_at": max(0, int(item.get("alerted_at") or 0)),
             }
+        raw_falls = loaded.get("falls") if isinstance(loaded, dict) and isinstance(loaded.get("falls"), dict) else {}
         PROXY_STATE = {
             "proxies": clean_proxies,
             "last_poll_at": max(0, int(loaded.get("last_poll_at") or 0)) if isinstance(loaded, dict) else 0,
+            "falls": {
+                "date": str(raw_falls.get("date") or "").strip()[:16],
+                "total": max(0, int(raw_falls.get("total") or 0)),
+                "proxies": {
+                    clean_display_text(k)[:120]: max(0, int(v or 0))
+                    for k, v in (raw_falls.get("proxies") or {}).items()
+                    if clean_display_text(k)
+                } if isinstance(raw_falls.get("proxies"), dict) else {},
+                "downtime_sec": max(0, int(raw_falls.get("downtime_sec") or 0)),
+                "downtime_proxies": {
+                    clean_display_text(k)[:120]: max(0, int(v or 0))
+                    for k, v in (raw_falls.get("downtime_proxies") or {}).items()
+                    if clean_display_text(k)
+                } if isinstance(raw_falls.get("downtime_proxies"), dict) else {},
+            },
         }
     except Exception:
-        PROXY_STATE = {"proxies": {}, "last_poll_at": 0}
+        PROXY_STATE = {"proxies": {}, "last_poll_at": 0, "falls": {}}
 
 
 def save_proxy_state():
@@ -3138,32 +3163,50 @@ def proxy_telegram_target():
     return token, chat
 
 
-def send_proxy_message(text, reply_markup=None):
+def send_proxy_message(text, reply_markup=None, thread_id=None):
     token, chat = proxy_telegram_target()
     if not token or not chat:
         log("proxy telegram target is empty")
         return False
-    return send_message_to(token, chat, text, reply_markup=reply_markup, fallback_plain_emoji=True, thread_id=PROXY_THREAD_ID)
+    effective_thread = PROXY_THREAD_ID if thread_id is None else str(thread_id or "").strip()
+    return send_message_to(token, chat, text, reply_markup=reply_markup, fallback_plain_emoji=True, thread_id=effective_thread)
 
 
-def send_rich_message(rich_html, reply_markup=None):
-    if not CHAT_ID:
+def send_rich_message_to(bot_token, chat_id, rich_html, reply_markup=None, thread_id=""):
+    target_chat = str(chat_id or "").strip()
+    if not target_chat:
         log("telegram chat id is empty")
         return False
     try:
         payload = {
-            "chat_id": CHAT_ID,
+            "chat_id": target_chat,
             "rich_message": json.dumps({"html": rich_html}, ensure_ascii=False),
         }
+        thread_val = str(thread_id or "").strip()
+        if thread_val and thread_val.isdigit():
+            payload["message_thread_id"] = thread_val
         if reply_markup is not None:
             payload["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
-        result = tg_call("sendRichMessage", payload)
+        result = tg_call_with_token(bot_token, "sendRichMessage", payload)
         msg = result.get("result", {})
         log(f"telegram sent rich message_id={msg.get('message_id')} chat_id={msg.get('chat', {}).get('id')}")
         return msg or True
     except Exception as exc:
         log(f"telegram rich send failed: {exc}")
         return False
+
+
+def send_proxy_rich_message(rich_html, reply_markup=None, thread_id=None):
+    token, chat = proxy_telegram_target()
+    if not token or not chat:
+        log("proxy telegram target is empty")
+        return False
+    effective_thread = PROXY_THREAD_ID if thread_id is None else str(thread_id or "").strip()
+    return send_rich_message_to(token, chat, rich_html, reply_markup=reply_markup, thread_id=effective_thread)
+
+
+def send_rich_message(rich_html, reply_markup=None):
+    return send_rich_message_to(BOT_TOKEN, CHAT_ID, rich_html, reply_markup=reply_markup)
 
 
 def edit_message_text(chat_id, message_id, text, reply_markup=None):
@@ -9575,43 +9618,308 @@ def proxy_alert_message(kind, info, alive_count=0, total_count=0):
     return "\n".join(lines)
 
 
-def proxy_status_report_message(items=None, poll_ts=0):
+def proxy_day_str(ts=None):
+    try:
+        return datetime.fromtimestamp(int(ts or now_ts())).strftime("%Y-%m-%d")
+    except Exception:
+        return datetime.now().strftime("%Y-%m-%d")
+
+
+def ensure_today_proxy_falls(ts=None):
+    day = proxy_day_str(ts)
+    falls = PROXY_STATE.setdefault("falls", {})
+    if not isinstance(falls, dict) or falls.get("date") != day:
+        falls = {
+            "date": day,
+            "total": 0,
+            "proxies": {},
+            "downtime_sec": 0,
+            "downtime_proxies": {},
+        }
+        PROXY_STATE["falls"] = falls
+    else:
+        if not isinstance(falls.get("proxies"), dict):
+            falls["proxies"] = {}
+        if not isinstance(falls.get("downtime_proxies"), dict):
+            falls["downtime_proxies"] = {}
+        falls.setdefault("total", 0)
+        falls.setdefault("downtime_sec", 0)
+    return falls
+
+
+def record_proxy_fall(name, ts=None):
+    falls = ensure_today_proxy_falls(ts)
+    label = clean_display_text(name or "unknown")[:120] or "unknown"
+    falls["total"] = int(falls.get("total") or 0) + 1
+    counts = falls.setdefault("proxies", {})
+    counts[label] = int(counts.get(label) or 0) + 1
+
+
+def record_proxy_downtime(name, down_since, ts):
+    if not down_since or ts <= down_since:
+        return 0
+    day_start = day_start_ts(ts)
+    overlap = max(0, int(ts) - max(int(down_since), day_start))
+    if overlap <= 0:
+        return 0
+    falls = ensure_today_proxy_falls(ts)
+    label = clean_display_text(name or "unknown")[:120] or "unknown"
+    falls["downtime_sec"] = int(falls.get("downtime_sec") or 0) + overlap
+    per_proxy = falls.setdefault("downtime_proxies", {})
+    per_proxy[label] = int(per_proxy.get(label) or 0) + overlap
+    return overlap
+
+
+def proxy_downtime_totals(items, ts):
+    with LOCK:
+        falls = dict(ensure_today_proxy_falls(ts))
+        falls_proxies = dict(falls.get("proxies") or {})
+        downtime_proxies = dict(falls.get("downtime_proxies") or {})
+        completed_downtime = int(falls.get("downtime_sec") or 0)
+    day_start = day_start_ts(ts)
+    dead_items = []
+    active_downtime = 0
+    per_proxy_downtime = dict(downtime_proxies)
+    for item in items:
+        if item.get("status") != "up":
+            down_since = int(item.get("down_since") or item.get("first_fail_at") or 0)
+            age = max(1, int(ts) - down_since) if down_since > 0 else 0
+            dead_items.append((item, age))
+            if down_since > 0:
+                overlap = max(0, int(ts) - max(down_since, day_start))
+                active_downtime += overlap
+                label = clean_display_text(item.get("name") or item.get("key") or "unknown")
+                per_proxy_downtime[label] = int(per_proxy_downtime.get(label) or 0) + overlap
+    total_downtime = completed_downtime + active_downtime
+    return dead_items, falls, falls_proxies, total_downtime, per_proxy_downtime
+
+
+def proxy_avg_latency_ms(item):
+    samples = int(item.get("latency_samples") or 0)
+    total = int(item.get("latency_sum_ms") or 0)
+    if samples > 0 and total > 0:
+        return max(1, int(round(total / samples)))
+    return int(item.get("latency_ms") or 0)
+
+
+def proxy_pool_avg_latency_ms(items):
+    vals = [int(item.get("latency_ms") or 0) for item in items if item.get("status") == "up" and int(item.get("latency_ms") or 0) > 0]
+    if not vals:
+        return 0
+    return max(1, int(round(sum(vals) / len(vals))))
+
+
+def proxy_status_cell(item, ts):
+    if item.get("status") == "up":
+        return "OK"
+    down_since = int(item.get("down_since") or item.get("first_fail_at") or 0)
+    if down_since > 0:
+        return f"OFF {format_age(max(1, int(ts) - down_since))}"
+    return "OFF"
+
+
+def proxy_card_message(item, ts, falls_proxies, per_proxy_downtime):
+    name = html.escape(clean_display_text(item.get("name") or item.get("key") or "unknown"))
+    proto = str(item.get("protocol") or "socks").upper()
+    if proto == "SOCKS":
+        proto = "SOCKS5"
+    addr = html.escape(f"{clean_display_text(item.get('address') or '-')}:{int(item.get('port') or 0)}")
+    label = clean_display_text(item.get("name") or item.get("key") or "unknown")
+    fall_count = int(falls_proxies.get(label) or 0)
+    down_sec = int(per_proxy_downtime.get(label) or 0)
+    sla_text = format_sla_percent(down_sec, 1, ts)
+    profiles = item.get("profiles") or []
+    profiles_text = f"{len(profiles)} шт." if profiles else "-"
+    avg_ms = proxy_avg_latency_ms(item)
+    avg_text = f"{avg_ms} мс" if avg_ms > 0 else "-"
+    updated = int(item.get("last_check_at") or ts)
+    status_str = "OK" if item.get("status") == "up" else f"OFFLINE {format_age(max(1, ts - int(item.get('down_since') or ts)))}" if int(item.get("down_since") or 0) > 0 else "OFFLINE"
+    footer = f"<i>Обновлено: {fmt_time(updated)} | Статус: {html.escape(status_str)}</i>"
+
+    lines = [f"<blockquote><b>{name}</b>\nАдрес: {addr} ({html.escape(proto)})</blockquote>", ""]
+    if item.get("status") == "up":
+        lat_ms = int(item.get("latency_ms") or 0)
+        lat_text = f"{lat_ms} мс" if lat_ms > 0 else "OK"
+        lines.append(f"<b>Пинг: {lat_text} | Средний: {avg_text} | SLA: {sla_text}</b>")
+    else:
+        err = html.escape(clean_display_text(item.get("last_error") or "недоступен")[:240])
+        lines.append(f"<b>Пинг: ошибка | Средний: {avg_text} | SLA: {sla_text}</b>")
+        lines.append(f"Ошибка: {err}")
+    lines.append(f"Профили: {html.escape(profiles_text)} | Падений сегодня: {fall_count}")
+    lines.append(footer)
+    return "\n".join(lines)
+
+
+def proxy_status_summary(items, ts):
+    total = max(len(items), 1)
+    alive = sum(1 for item in items if item.get("status") == "up")
+    dead_items, falls, falls_proxies, total_downtime, _per_proxy_downtime = proxy_downtime_totals(items, ts)
+    avg_pool_ms = proxy_pool_avg_latency_ms(items)
+    avg_pool_text = f"{avg_pool_ms} мс" if avg_pool_ms > 0 else "-"
+
+    lines = [
+        "",
+        "<blockquote>На данный момент:</blockquote>",
+        f"<b>Живо: {alive}/{len(items)}</b>",
+        f"<b>SLA за сегодня: {format_sla_percent(total_downtime, total, ts)}</b>",
+        f"<b>Средний пинг: {avg_pool_text}</b>",
+        "",
+        f"<b>Общее кол-во падений за сегодня: {int(falls.get('total') or 0)}</b>",
+        f"<b>Общее время даунтайма за сегодня: {format_duration_ru(total_downtime)}</b>",
+        "<b>Мертво:</b>",
+    ]
+    if dead_items:
+        dead_items.sort(key=lambda pair: natural_sort_key(pair[0].get("name") or pair[0].get("key") or ""))
+        for item, age in dead_items:
+            name = html.escape(clean_display_text(item.get("name") or item.get("key") or "unknown"))
+            addr = html.escape(f"{clean_display_text(item.get('address') or '-')}:{int(item.get('port') or 0)}")
+            err = html.escape(clean_display_text(item.get("last_error") or "недоступен"))
+            last_ok = int(item.get("last_ok_at") or 0)
+            lines += [
+                f"<blockquote><b>{name}</b>",
+                f"Адрес: {addr}",
+                f"Причина: {err}",
+                f"Последний OK: {fmt_time(last_ok) if last_ok > 0 else '-'}",
+                f"В даунтайме: {format_duration_ru(age) if age > 0 else 'только что'}</blockquote>",
+            ]
+    else:
+        lines.append("нет")
+
+    if falls_proxies:
+        lines.append("")
+        lines.append("<b>Топ лист прокси которые падали:</b>")
+        top_lines = []
+        for name, count in sorted(falls_proxies.items(), key=lambda pair: (-int(pair[1]), natural_sort_key(pair[0]))):
+            if int(count or 0) > 0:
+                top_lines.append(f"{html.escape(clean_display_text(name))}: {int(count)} раз")
+        if top_lines:
+            lines.append(f"<blockquote>{chr(10).join(top_lines)}</blockquote>")
+    return "\n".join(lines)
+
+
+def aggregate_proxy_message(items=None, poll_ts=0):
+    ts = int(poll_ts or now_ts())
     if items is None:
         with LOCK:
             items = [dict(v) for v in PROXY_STATE.get("proxies", {}).values()]
-            poll_ts = int(PROXY_STATE.get("last_poll_at") or 0)
+            ts = int(PROXY_STATE.get("last_poll_at") or ts)
     items = sorted(items, key=lambda item: (natural_sort_key(item.get("name") or ""), item.get("address") or "", int(item.get("port") or 0)))
-    total = len(items)
-    alive = sum(1 for item in items if item.get("status") == "up")
-    header_emoji = RESTORED_EMOJI if (total > 0 and alive == total) else LOST_EMOJI
-    lines = [
-        f"{header_emoji} #proxyStatus",
-        "<b>Статус прокси</b>",
-        ALERT_SEPARATOR,
-        detail_line("Живых", f"{alive}/{total}"),
-        detail_line("Проверка", f"{PROXY_PROBE_HOST}:{PROXY_PROBE_PORT}{PROXY_PROBE_PATH}"),
-    ]
-    if poll_ts > 0:
-        lines.append(detail_line("Обновлено", fmt_time(poll_ts)))
     if not items:
-        lines += ["", "<i>Прокси в профилях Remnawave и конфиге не найдены.</i>"]
-        return "\n".join(lines)
-    now = now_ts()
+        return "<b>Статистика прокси</b>\n\nПрокси в профилях Remnawave и конфиге не найдены."
+    _dead_items, _falls, falls_proxies, _total_downtime, per_proxy_downtime = proxy_downtime_totals(items, ts)
+    parts = ["<b>Статистика прокси</b>"]
+    for item in items:
+        parts.append("")
+        parts.append(proxy_card_message(item, ts, falls_proxies, per_proxy_downtime))
+    parts.append(proxy_status_summary(items, ts))
+    return "\n".join(parts)
+
+
+def rich_proxy_rows(items, ts, falls_proxies, per_proxy_downtime):
     rows = []
     for item in items:
-        name = html.escape(clean_display_text(item.get("name") or item.get("key") or "unknown"))
-        addr = html.escape(f"{clean_display_text(item.get('address') or '-')}:{int(item.get('port') or 0)}")
-        if item.get("status") == "up":
-            latency = int(item.get("latency_ms") or 0)
-            lat_str = f"{latency} мс" if latency > 0 else "OK"
-            rows.append(f"❇️ <b>{name}</b> — <code>{addr}</code> • {lat_str}")
+        label = clean_display_text(item.get("name") or item.get("key") or "unknown")
+        addr = f"{clean_display_text(item.get('address') or '-')}:{int(item.get('port') or 0)}"
+        is_up = item.get("status") == "up"
+        lat_ms = int(item.get("latency_ms") or 0)
+        ping_text = f"{lat_ms} мс" if (is_up and lat_ms > 0) else ("OK" if is_up else "ошибка")
+        avg_ms = proxy_avg_latency_ms(item)
+        avg_text = f"{avg_ms} мс" if avg_ms > 0 else "-"
+        profiles_cnt = str(len(item.get("profiles") or []))
+        falls_cnt = str(int(falls_proxies.get(label) or 0))
+        sla_text = format_sla_percent(int(per_proxy_downtime.get(label) or 0), 1, ts)
+        status_text = proxy_status_cell(item, ts)
+        rows.append([
+            (label, "left"),
+            (addr, "left"),
+            (ping_text, "right"),
+            (avg_text, "right"),
+            (profiles_cnt, "center"),
+            (falls_cnt, "center"),
+            (sla_text, "right"),
+            (status_text, "center"),
+        ])
+    return rows
+
+
+def rich_proxy_status_summary(items, ts):
+    total = max(len(items), 1)
+    alive = sum(1 for item in items if item.get("status") == "up")
+    dead_items, falls, falls_proxies, total_downtime, _per_proxy_downtime = proxy_downtime_totals(items, ts)
+    parts = [
+        "<h4>На данный момент</h4>",
+        f"<p><b>Живо:</b> {rich_text(f'{alive}/{len(items)}')}</p>",
+        f"<p><b>SLA за сегодня:</b> {rich_text(format_sla_percent(total_downtime, total, ts))}</p>",
+        f"<p><b>Общее кол-во падений за сегодня:</b> {rich_text(int(falls.get('total') or 0))}</p>",
+        f"<p><b>Общее время даунтайма за сегодня:</b> {rich_text(format_duration_ru(total_downtime))}</p>",
+    ]
+    if dead_items:
+        dead_lines = []
+        dead_items.sort(key=lambda pair: natural_sort_key(pair[0].get("name") or pair[0].get("key") or ""))
+        for item, age in dead_items:
+            name = clean_display_text(item.get("name") or item.get("key") or "unknown")
+            addr = f"{clean_display_text(item.get('address') or '-')}:{int(item.get('port') or 0)}"
+            err = clean_display_text(item.get("last_error") or "недоступен")
+            dur = format_duration_ru(age) if age > 0 else "только что"
+            dead_lines.append(f"{name} ({addr}) - {dur} ({err})")
+        parts.append("<blockquote>" + "<br/>".join(rich_text(line) for line in dead_lines) + "</blockquote>")
+    else:
+        parts.append("<p><b>Мертво:</b> нет</p>")
+    if falls_proxies:
+        top_lines = [
+            f"{clean_display_text(name)}: {int(count)} раз"
+            for name, count in sorted(falls_proxies.items(), key=lambda pair: (-int(pair[1]), natural_sort_key(pair[0])))
+            if int(count or 0) > 0
+        ]
+        if top_lines:
+            parts.append("<details><summary>Топ падений</summary>" + "<br/>".join(rich_text(line) for line in top_lines) + "</details>")
+    return "".join(parts)
+
+
+def aggregate_proxy_rich_message(items=None, poll_ts=0):
+    ts = int(poll_ts or now_ts())
+    if items is None:
+        with LOCK:
+            items = [dict(v) for v in PROXY_STATE.get("proxies", {}).values()]
+            ts = int(PROXY_STATE.get("last_poll_at") or ts)
+    items = sorted(items, key=lambda item: (natural_sort_key(item.get("name") or ""), item.get("address") or "", int(item.get("port") or 0)))
+    if not items:
+        return "<h3>Статистика прокси</h3><p>Прокси в профилях Remnawave и конфиге не найдены.</p>"
+    _dead_items, _falls, falls_proxies, _total_downtime, per_proxy_downtime = proxy_downtime_totals(items, ts)
+    headers = ["Прокси", "Адрес", "Пинг", "Ср. пинг", "Профили", "Падений", "SLA", "Статус"]
+    avg_pool_ms = proxy_pool_avg_latency_ms(items)
+    footer = f"Проверка: {PROXY_PROBE_HOST}:{PROXY_PROBE_PORT}{PROXY_PROBE_PATH}"
+    if avg_pool_ms > 0:
+        footer = f"{footer} | Средний пинг: {avg_pool_ms} мс"
+    parts = [
+        "<h3>Статистика прокси</h3>",
+        rich_table(headers, rich_proxy_rows(items, ts, falls_proxies, per_proxy_downtime), footer=footer),
+        rich_proxy_status_summary(items, ts),
+    ]
+    return "".join(part for part in parts if part)
+
+
+def send_stats_proxy(use_rich=True, proxy_target=False, items=None, poll_ts=0, thread_id=None):
+    if items is None:
+        snapshot = proxy_monitor_live_snapshot()
+        items = snapshot.get("items") or []
+        poll_ts = snapshot.get("poll_ts") or now_ts()
+    if use_rich or RICH_STATS_ENABLED:
+        rich_html = aggregate_proxy_rich_message(items=items, poll_ts=poll_ts)
+        if proxy_target:
+            if send_proxy_rich_message(rich_html, thread_id=thread_id):
+                return True
         else:
-            down_since = int(item.get("down_since") or 0)
-            down_dur = f" ({format_duration_ru(max(1, now - down_since))})" if down_since > 0 else ""
-            err = html.escape(clean_display_text(item.get("last_error") or "недоступен"))
-            rows.append(f"🚨 <b>{name}</b> — <code>{addr}</code> • недоступен{down_dur} — {err}")
-    lines += ["", "<blockquote>" + "\n".join(rows) + "</blockquote>"]
-    return "\n".join(lines)
+            if send_rich_message(rich_html):
+                return True
+    plain_html = aggregate_proxy_message(items=items, poll_ts=poll_ts)
+    if proxy_target:
+        return bool(send_proxy_message(plain_html, thread_id=thread_id))
+    return bool(send_message(plain_html))
+
+
+def proxy_status_report_message(items=None, poll_ts=0):
+    return aggregate_proxy_message(items=items, poll_ts=poll_ts)
 
 
 def alert_proxy(kind, info, alive_count=0, total_count=0):
@@ -9641,7 +9949,9 @@ def proxy_monitor_poll_once(notify=True):
     probe_results = probe_proxies_parallel(discovered)
     alerts = []
     current_keys = set()
+    day = proxy_day_str(ts)
     with LOCK:
+        ensure_today_proxy_falls(ts)
         state_map = PROXY_STATE.setdefault("proxies", {})
         for item in discovered:
             key = item["key"]
@@ -9649,6 +9959,11 @@ def proxy_monitor_poll_once(notify=True):
             old = state_map.get(key) if isinstance(state_map.get(key), dict) else {}
             prev_status = str(old.get("status") or "").strip().lower()
             probe = probe_results.get(key) or {"ok": False, "latency_ms": 0, "error": "нет результата проверки"}
+            same_day = str(old.get("checks_date") or "") == day
+            lat_sum = int(old.get("latency_sum_ms") or 0) if same_day else 0
+            lat_samples = int(old.get("latency_samples") or 0) if same_day else 0
+            checks_ok = int(old.get("checks_ok_today") or 0) if same_day else 0
+            checks_total = (int(old.get("checks_total_today") or 0) if same_day else 0) + 1
             record = {
                 "key": key,
                 "protocol": item["protocol"],
@@ -9664,21 +9979,33 @@ def proxy_monitor_poll_once(notify=True):
                 "last_ok_at": int(old.get("last_ok_at") or 0),
                 "last_check_at": ts,
                 "latency_ms": int(old.get("latency_ms") or 0),
+                "latency_sum_ms": lat_sum,
+                "latency_samples": lat_samples,
+                "checks_date": day,
+                "checks_ok_today": checks_ok,
+                "checks_total_today": checks_total,
                 "last_error": str(old.get("last_error") or ""),
                 "alerted_status": str(old.get("alerted_status") or ""),
                 "alerted_at": int(old.get("alerted_at") or 0),
             }
             if probe.get("ok"):
                 was_down = prev_status == "down"
-                downtime_sec = max(0, ts - int(old.get("down_since") or ts)) if was_down else 0
+                prev_down_since = int(old.get("down_since") or ts)
+                downtime_sec = max(0, ts - prev_down_since) if was_down else 0
+                lat_val = int(probe.get("latency_ms") or 0)
                 record["status"] = "up"
                 record["fail_streak"] = 0
                 record["first_fail_at"] = 0
                 record["down_since"] = 0
                 record["last_ok_at"] = ts
-                record["latency_ms"] = int(probe.get("latency_ms") or 0)
+                record["latency_ms"] = lat_val
+                if lat_val > 0:
+                    record["latency_sum_ms"] = lat_sum + lat_val
+                    record["latency_samples"] = lat_samples + 1
+                record["checks_ok_today"] = checks_ok + 1
                 record["last_error"] = ""
                 if was_down:
+                    record_proxy_downtime(record["name"], prev_down_since, ts)
                     record["alerted_status"] = "up"
                     record["alerted_at"] = ts
                     snap = dict(record)
@@ -9699,6 +10026,7 @@ def proxy_monitor_poll_once(notify=True):
                     record["down_since"] = first_fail
                     record["alerted_status"] = "down"
                     record["alerted_at"] = ts
+                    record_proxy_fall(record["name"], ts)
                     alerts.append(("down", dict(record)))
                 else:
                     record["status"] = prev_status or "up"
@@ -9747,6 +10075,7 @@ def proxy_monitor_live_snapshot():
     if not discovered:
         return {"items": [], "poll_ts": ts, "error": remna_error}
     probe_results = probe_proxies_parallel(discovered)
+    day = proxy_day_str(ts)
     with LOCK:
         state_map = dict(PROXY_STATE.get("proxies") or {})
     items = []
@@ -9755,6 +10084,10 @@ def proxy_monitor_live_snapshot():
         old = state_map.get(key) if isinstance(state_map.get(key), dict) else {}
         probe = probe_results.get(key) or {"ok": False, "latency_ms": 0, "error": "нет результата"}
         is_ok = bool(probe.get("ok"))
+        same_day = str(old.get("checks_date") or "") == day
+        lat_val = int(probe.get("latency_ms") or 0) if is_ok else 0
+        lat_sum = (int(old.get("latency_sum_ms") or 0) if same_day else 0) + (lat_val if lat_val > 0 else 0)
+        lat_samples = (int(old.get("latency_samples") or 0) if same_day else 0) + (1 if lat_val > 0 else 0)
         items.append({
             "key": key,
             "protocol": item["protocol"],
@@ -9763,7 +10096,11 @@ def proxy_monitor_live_snapshot():
             "port": int(item["port"]),
             "profiles": list(item.get("profiles") or []),
             "status": "up" if is_ok else "down",
-            "latency_ms": int(probe.get("latency_ms") or 0) if is_ok else 0,
+            "latency_ms": lat_val,
+            "latency_sum_ms": lat_sum,
+            "latency_samples": lat_samples,
+            "last_ok_at": ts if is_ok else int(old.get("last_ok_at") or 0),
+            "last_check_at": ts,
             "last_error": "" if is_ok else str(probe.get("error") or "недоступен"),
             "down_since": 0 if is_ok else int(old.get("down_since") or old.get("first_fail_at") or 0),
         })
@@ -9771,8 +10108,96 @@ def proxy_monitor_live_snapshot():
 
 
 def handle_proxies_command():
-    snapshot = proxy_monitor_live_snapshot()
-    send_message(proxy_status_report_message(snapshot.get("items") or [], poll_ts=snapshot.get("poll_ts") or now_ts()))
+    send_stats_proxy(use_rich=True, proxy_target=False)
+
+
+def load_proxy_offset():
+    try:
+        with open(PROXY_OFFSET_FILE, "r", encoding="utf-8") as fh:
+            return int(fh.read().strip())
+    except Exception:
+        return None
+
+
+def save_proxy_offset(offset):
+    atomic_write(PROXY_OFFSET_FILE, str(int(offset)))
+
+
+def proxy_bot_polling_enabled():
+    if not PROXY_MONITOR_ENABLED or not PROXY_BOT_POLLING:
+        return False
+    token = str(PROXY_BOT_TOKEN or "").strip()
+    if not token or token == str(BOT_TOKEN or "").strip():
+        return False
+    _, target_chat = proxy_telegram_target()
+    return bool(target_chat)
+
+
+def proxy_bot_message_allowed(message, target_chat):
+    chat_id = str((message.get("chat") or {}).get("id", ""))
+    if chat_id != str(target_chat):
+        return False
+    from_id = str((message.get("from") or {}).get("id", ""))
+    sender_chat_id = str((message.get("sender_chat") or {}).get("id", ""))
+    return from_id == ALLOWED_USER_ID or (bool(sender_chat_id) and sender_chat_id == str(target_chat))
+
+
+def proxy_bot_loop():
+    if not proxy_bot_polling_enabled():
+        return
+    token = str(PROXY_BOT_TOKEN).strip()
+    _, target_chat = proxy_telegram_target()
+    try:
+        info = tg_call_with_token(token, "getWebhookInfo", timeout=15)
+        webhook_url = str((info.get("result") or {}).get("url") or "").strip()
+        if webhook_url:
+            log(f"proxy bot has active webhook ({webhook_url}), command polling skipped")
+            return
+    except Exception as exc:
+        log(f"proxy bot webhook check failed: {exc}")
+
+    offset = load_proxy_offset()
+    if offset is None:
+        try:
+            recent = tg_call_with_token(token, "getUpdates", {"timeout": 0, "limit": 1, "offset": -1}, timeout=15)
+            result = recent.get("result") or []
+            if result:
+                offset = int(result[-1]["update_id"]) + 1
+                save_proxy_offset(offset)
+        except Exception as exc:
+            log(f"proxy bot initial getUpdates failed: {exc}")
+
+    conflict_backoff = 30
+    while True:
+        try:
+            params = {"timeout": 25, "limit": 20, "allowed_updates": json.dumps(["message", "channel_post"])}
+            if offset is not None:
+                params["offset"] = offset
+            updates = tg_call_with_token(token, "getUpdates", params, timeout=35).get("result") or []
+            conflict_backoff = 30
+            for item in updates:
+                update_id = int(item.get("update_id", 0))
+                offset = update_id + 1
+                save_proxy_offset(offset)
+                message = item.get("message") or item.get("channel_post") or {}
+                if not isinstance(message, dict):
+                    continue
+                if not proxy_bot_message_allowed(message, target_chat):
+                    continue
+                text = str(message.get("text") or "")
+                command = text.split()[0].split("@", 1)[0].lower() if text.split() else ""
+                if command in ("/stats_proxy", "/proxies"):
+                    msg_thread = str(message.get("message_thread_id") or "").strip() or PROXY_THREAD_ID
+                    send_stats_proxy(use_rich=True, proxy_target=True, thread_id=msg_thread)
+        except Exception as exc:
+            err_str = str(exc)
+            if "409" in err_str or "conflict" in err_str.lower():
+                log(f"proxy bot polling conflict (another bot instance active), sleeping {conflict_backoff}s")
+                time.sleep(conflict_backoff)
+                conflict_backoff = min(conflict_backoff * 2, 300)
+            else:
+                log(f"proxy bot loop failed: {exc}")
+                time.sleep(5)
 
 
 def proxy_monitor_cli(argv):
@@ -9793,7 +10218,7 @@ def proxy_monitor_cli(argv):
         print(f"{entry['name']}\t{entry['address']}:{entry['port']}\t{state_str}\tprofiles={len(entry['profiles'])}")
     print(f"SUMMARY\talive={alive}/{total}")
     if argv[0] == "--proxy-test":
-        sent = send_proxy_message(proxy_status_report_message(items, poll_ts=ts))
+        sent = send_stats_proxy(use_rich=True, proxy_target=True, items=items, poll_ts=ts)
         if not sent:
             print("error\tНе удалось отправить сообщение в Telegram (проверь PROXY_BOT_TOKEN / PROXY_CHAT_ID)", file=sys.stderr)
             return 1
@@ -14662,6 +15087,7 @@ BOT_HELP_SECTIONS = (
         ("/stats_wl_table", "Принудительно отправить rich-таблицу обходов."),
         ("/stats_wl_full", "Показать расширенную статистику обходов с ресурсами."),
         ("/stats_bl", "Открыть статистику обычных машин по группам."),
+        ("/stats_proxy", "Показать статистику прокси (пинг, SLA, падения)."),
         ("/stats_off <машина|список>", "Исключить машины из статистики, SLA и downtime."),
         ("/stats_on <машина|список>", "Вернуть машины в статистику, SLA и downtime."),
         ("/statsrevoke <время|full>", "Скорректировать или сбросить downtime за сегодня."),
@@ -14705,7 +15131,7 @@ BOT_HELP_SECTIONS = (
         ("/ip_enable_force <машина>", "То же, что /ip_enable; блокировки отключены."),
     )),
     ("Проверка и диалоги", (
-        ("/proxies", "Проверить и показать статус прокси из Remnawave."),
+        ("/proxies", "Алиас команды /stats_proxy."),
         ("/down <машина>", "Отправить тестовый lost-алерт."),
         ("/up <машина>", "Отправить тестовый restored-алерт."),
         ("/emoji <premium emoji>", "Получить ID premium emoji и готовый тег."),
@@ -14901,7 +15327,7 @@ def bot_loop():
                     handle_ip_enable(text, force=False)
                 elif chat_id == str(CHAT_ID) and from_id == ALLOWED_USER_ID and command == "/ip_enable_force":
                     handle_ip_enable(text, force=True)
-                elif chat_id == str(CHAT_ID) and from_id == ALLOWED_USER_ID and command == "/proxies":
+                elif chat_id == str(CHAT_ID) and from_id == ALLOWED_USER_ID and command in ("/stats_proxy", "/proxies"):
                     handle_proxies_command()
                 elif chat_id == str(CHAT_ID) and from_id == ALLOWED_USER_ID and command == "/down":
                     handle_test_alert(text, "down")
@@ -14971,6 +15397,8 @@ def main():
     threading.Thread(target=ip_limit_penalty_loop, daemon=True).start()
     threading.Thread(target=remna_node_loop, daemon=True).start()
     threading.Thread(target=proxy_monitor_loop, daemon=True).start()
+    if proxy_bot_polling_enabled():
+        threading.Thread(target=proxy_bot_loop, daemon=True).start()
     threading.Thread(target=remna_ip_limit_loop, daemon=True).start()
     threading.Thread(target=bot_loop, daemon=True).start()
     if DAILY_REPORT_TIME:

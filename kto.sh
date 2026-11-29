@@ -7,7 +7,7 @@ IFS=$'\n\t'
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 KTO_RAW_BASE="${KTO_RAW_BASE:-https://raw.githubusercontent.com/Alpha012/kto-optimize/main}"
 SCRIPT_VERSION="1.4.8.8"
-SCRIPT_BUILD="v358"
+SCRIPT_BUILD="v359"
 NODE_PORT="${KTO_NODE_PORT:-1488}"
 PANEL_IP="${KTO_PANEL_IP:-64.188.91.72}"
 WARP_INSTALL_URL="${KTO_WARP_INSTALL_URL:-https://raw.githubusercontent.com/tagashi666/vps-warp/main/warp_install.sh}"
@@ -170,6 +170,7 @@ ASN_LOOKUP_ENABLED_DEFAULT="${KTO_COLLECTOR_ASN_LOOKUP_ENABLED_DEFAULT:-1}"
 ASN_CACHE_SEC_DEFAULT="${KTO_COLLECTOR_ASN_CACHE_SEC_DEFAULT:-604800}"
 ASN_TIMEOUT_SEC_DEFAULT="${KTO_COLLECTOR_ASN_TIMEOUT_SEC_DEFAULT:-2}"
 PROXY_MONITOR_ENABLED_DEFAULT="${KTO_COLLECTOR_PROXY_MONITOR_ENABLED_DEFAULT:-1}"
+PROXY_BOT_POLLING_DEFAULT="${KTO_COLLECTOR_PROXY_BOT_POLLING_DEFAULT:-1}"
 PROXY_POLL_SEC_DEFAULT="${KTO_COLLECTOR_PROXY_POLL_SEC_DEFAULT:-60}"
 PROXY_TIMEOUT_SEC_DEFAULT="${KTO_COLLECTOR_PROXY_TIMEOUT_SEC_DEFAULT:-8}"
 PROXY_FAIL_CONFIRM_DEFAULT="${KTO_COLLECTOR_PROXY_FAIL_CONFIRM_DEFAULT:-2}"
@@ -5992,7 +5993,7 @@ ensure_haproxy_firewall_guard() {
     [[ -n "$listener_ports" ]] || return 0
 
     if "${SUDO[@]}" test -x "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null &&
-        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v358"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
+        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v359"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
         manager_current=1
     fi
     if "${SUDO[@]}" test -s "$HAPROXY_FIREWALL_UNIT" 2>/dev/null &&
@@ -6005,7 +6006,7 @@ ensure_haproxy_firewall_guard() {
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-KTO_HAPROXY_FIREWALL_BUILD="v358"
+KTO_HAPROXY_FIREWALL_BUILD="v359"
 CONFIG="${KTO_HAPROXY_CONFIG:-/etc/haproxy/haproxy.cfg}"
 
 command -v ufw >/dev/null 2>&1 || exit 0
@@ -14807,11 +14808,11 @@ install_stats_collector() {
     local listen_host listen_port secret bot_token chat_id allowed_user stale_sec wl_offline_confirm_sec bl_stale_sec bl_offline_confirm_sec bl_stale_fallback_sec bl_push_interval_sec push_miss_window_sec push_miss_threshold push_miss_alert_cooldown scan_alert_delta expected_nodes daily_report_time ssh_base_allowed_ips dashboard_enabled dashboard_token dashboard_effective_token dashboard_host existing_config=0
     local ip_limit_enabled ip_limit_source ip_limit_max_ips ip_limit_max_events ip_limit_window_sec ip_limit_alert_cooldown ip_limit_scan_sec ip_limit_alert_threshold ip_limit_alert_top ip_limit_enforce_enabled ip_limit_drop_enabled ip_limit_penalty_sec
     local remna_api_url remna_api_token remna_api_cache_sec remna_api_insecure remna_node_alert_enabled remna_node_poll_sec remna_offline_guard_enabled remna_offline_state_max_age_sec remna_offline_log_grace_sec asn_lookup_enabled asn_cache_sec asn_timeout_sec
-    local proxy_monitor_enabled proxy_bot_token proxy_chat_id proxy_thread_id proxy_poll_sec proxy_timeout_sec proxy_fail_confirm proxy_probe_host proxy_probe_port proxy_probe_path proxy_static_list
+    local proxy_monitor_enabled proxy_bot_token proxy_chat_id proxy_thread_id proxy_bot_polling proxy_poll_sec proxy_timeout_sec proxy_fail_confirm proxy_probe_host proxy_probe_port proxy_probe_path proxy_static_list
     local safe_host safe_port safe_secret safe_bot safe_chat safe_user safe_stale safe_wl_offline_confirm safe_bl_stale safe_bl_offline_confirm safe_bl_stale_fallback safe_bl_push_interval safe_push_miss_window safe_push_miss_threshold safe_push_miss_cooldown safe_scan_alert_delta safe_expected safe_tz safe_daily safe_ssh_base_allowed_ips safe_dashboard_enabled safe_dashboard_token
     local safe_ip_limit_enabled safe_ip_limit_source safe_ip_limit_max_ips safe_ip_limit_max_events safe_ip_limit_window safe_ip_limit_cooldown safe_ip_limit_scan_sec safe_ip_limit_alert_threshold safe_ip_limit_alert_top safe_ip_limit_enforce_enabled safe_ip_limit_drop_enabled safe_ip_limit_penalty_sec
     local safe_remna_api_url safe_remna_api_token safe_remna_api_cache_sec safe_remna_api_insecure safe_remna_node_alert_enabled safe_remna_node_poll_sec safe_remna_offline_guard_enabled safe_remna_offline_state_max_age_sec safe_remna_offline_log_grace_sec safe_asn_lookup_enabled safe_asn_cache_sec safe_asn_timeout_sec
-    local safe_proxy_monitor_enabled safe_proxy_bot_token safe_proxy_chat_id safe_proxy_thread_id safe_proxy_poll_sec safe_proxy_timeout_sec safe_proxy_fail_confirm safe_proxy_probe_host safe_proxy_probe_port safe_proxy_probe_path safe_proxy_static_list
+    local safe_proxy_monitor_enabled safe_proxy_bot_token safe_proxy_chat_id safe_proxy_thread_id safe_proxy_bot_polling safe_proxy_poll_sec safe_proxy_timeout_sec safe_proxy_fail_confirm safe_proxy_probe_host safe_proxy_probe_port safe_proxy_probe_path safe_proxy_static_list
 
     if "${SUDO[@]}" test -s "$STATS_COLLECTOR_CONFIG" 2>/dev/null; then
         listen_host="$(config_get KTO_COLLECTOR_LISTEN_HOST "$STATS_COLLECTOR_CONFIG")"
@@ -14863,6 +14864,7 @@ install_stats_collector() {
         proxy_bot_token="$(config_get KTO_COLLECTOR_PROXY_BOT_TOKEN "$STATS_COLLECTOR_CONFIG")"
         proxy_chat_id="$(config_get KTO_COLLECTOR_PROXY_CHAT_ID "$STATS_COLLECTOR_CONFIG")"
         proxy_thread_id="$(config_get KTO_COLLECTOR_PROXY_THREAD_ID "$STATS_COLLECTOR_CONFIG")"
+        proxy_bot_polling="$(config_get KTO_COLLECTOR_PROXY_BOT_POLLING "$STATS_COLLECTOR_CONFIG")"
         proxy_poll_sec="$(config_get KTO_COLLECTOR_PROXY_POLL_SEC "$STATS_COLLECTOR_CONFIG")"
         proxy_timeout_sec="$(config_get KTO_COLLECTOR_PROXY_TIMEOUT_SEC "$STATS_COLLECTOR_CONFIG")"
         proxy_fail_confirm="$(config_get KTO_COLLECTOR_PROXY_FAIL_CONFIRM "$STATS_COLLECTOR_CONFIG")"
@@ -14933,6 +14935,7 @@ install_stats_collector() {
         proxy_bot_token="${proxy_bot_token:-}"
         proxy_chat_id="${proxy_chat_id:-}"
         proxy_thread_id="${proxy_thread_id:-}"
+        proxy_bot_polling="${proxy_bot_polling:-$PROXY_BOT_POLLING_DEFAULT}"
         proxy_poll_sec="${proxy_poll_sec:-$PROXY_POLL_SEC_DEFAULT}"
         proxy_timeout_sec="${proxy_timeout_sec:-$PROXY_TIMEOUT_SEC_DEFAULT}"
         proxy_fail_confirm="${proxy_fail_confirm:-$PROXY_FAIL_CONFIRM_DEFAULT}"
@@ -14990,6 +14993,7 @@ install_stats_collector() {
         proxy_bot_token=""
         proxy_chat_id=""
         proxy_thread_id=""
+        proxy_bot_polling="$PROXY_BOT_POLLING_DEFAULT"
         proxy_poll_sec="$PROXY_POLL_SEC_DEFAULT"
         proxy_timeout_sec="$PROXY_TIMEOUT_SEC_DEFAULT"
         proxy_fail_confirm="$PROXY_FAIL_CONFIRM_DEFAULT"
@@ -15115,6 +15119,9 @@ install_stats_collector() {
     if [[ -n "${KTO_COLLECTOR_PROXY_THREAD_ID+x}" ]]; then
         proxy_thread_id="$KTO_COLLECTOR_PROXY_THREAD_ID"
     fi
+    if [[ -n "${KTO_COLLECTOR_PROXY_BOT_POLLING+x}" ]]; then
+        proxy_bot_polling="$KTO_COLLECTOR_PROXY_BOT_POLLING"
+    fi
     if [[ -n "${KTO_COLLECTOR_PROXY_POLL_SEC:-}" ]]; then
         proxy_poll_sec="$KTO_COLLECTOR_PROXY_POLL_SEC"
     fi
@@ -15191,6 +15198,7 @@ install_stats_collector() {
     safe_proxy_bot_token="$(escape_config_value "$proxy_bot_token")"
     safe_proxy_chat_id="$(escape_config_value "$proxy_chat_id")"
     safe_proxy_thread_id="$(escape_config_value "$proxy_thread_id")"
+    safe_proxy_bot_polling="$(escape_config_value "$proxy_bot_polling")"
     safe_proxy_poll_sec="$(escape_config_value "$proxy_poll_sec")"
     safe_proxy_timeout_sec="$(escape_config_value "$proxy_timeout_sec")"
     safe_proxy_fail_confirm="$(escape_config_value "$proxy_fail_confirm")"
@@ -15258,6 +15266,7 @@ KTO_COLLECTOR_PROXY_MONITOR_ENABLED="$safe_proxy_monitor_enabled"
 KTO_COLLECTOR_PROXY_BOT_TOKEN="$safe_proxy_bot_token"
 KTO_COLLECTOR_PROXY_CHAT_ID="$safe_proxy_chat_id"
 KTO_COLLECTOR_PROXY_THREAD_ID="$safe_proxy_thread_id"
+KTO_COLLECTOR_PROXY_BOT_POLLING="$safe_proxy_bot_polling"
 KTO_COLLECTOR_PROXY_POLL_SEC="$safe_proxy_poll_sec"
 KTO_COLLECTOR_PROXY_TIMEOUT_SEC="$safe_proxy_timeout_sec"
 KTO_COLLECTOR_PROXY_FAIL_CONFIRM="$safe_proxy_fail_confirm"

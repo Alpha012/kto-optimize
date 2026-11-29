@@ -113,13 +113,15 @@ class ProxyMonitorTests(unittest.TestCase):
         self.state = tempfile.TemporaryDirectory()
         collector.STATE_DIR = self.state.name
         collector.PROXY_STATE_FILE = os.path.join(self.state.name, "proxy_monitor.json")
-        collector.PROXY_STATE = {"proxies": {}, "last_poll_at": 0}
+        collector.PROXY_STATE = {"proxies": {}, "last_poll_at": 0, "falls": {}}
         self._orig = {
             "BOT_TOKEN": collector.BOT_TOKEN,
             "CHAT_ID": collector.CHAT_ID,
+            "ALLOWED_USER_ID": collector.ALLOWED_USER_ID,
             "PROXY_BOT_TOKEN": collector.PROXY_BOT_TOKEN,
             "PROXY_CHAT_ID": collector.PROXY_CHAT_ID,
             "PROXY_THREAD_ID": collector.PROXY_THREAD_ID,
+            "PROXY_BOT_POLLING": collector.PROXY_BOT_POLLING,
             "PROXY_MONITOR_ENABLED": collector.PROXY_MONITOR_ENABLED,
             "PROXY_FAIL_CONFIRM": collector.PROXY_FAIL_CONFIRM,
             "PROXY_STATIC_LIST": collector.PROXY_STATIC_LIST,
@@ -128,15 +130,19 @@ class ProxyMonitorTests(unittest.TestCase):
             "discover_proxies": collector.discover_proxies,
             "probe_proxies_parallel": collector.probe_proxies_parallel,
             "send_proxy_message": collector.send_proxy_message,
+            "send_proxy_rich_message": collector.send_proxy_rich_message,
             "send_message": collector.send_message,
+            "send_rich_message": collector.send_rich_message,
             "tg_call_with_token": collector.tg_call_with_token,
             "now_ts": collector.now_ts,
         }
         collector.BOT_TOKEN = "main-bot-token"
         collector.CHAT_ID = "-1001111111111"
+        collector.ALLOWED_USER_ID = "646296998"
         collector.PROXY_BOT_TOKEN = "proxy-bot-token"
         collector.PROXY_CHAT_ID = "-1002222222222"
         collector.PROXY_THREAD_ID = ""
+        collector.PROXY_BOT_POLLING = True
         collector.PROXY_MONITOR_ENABLED = True
         collector.PROXY_FAIL_CONFIRM = 2
         collector.PROXY_STATIC_LIST = ""
@@ -280,12 +286,14 @@ class ProxyMonitorTests(unittest.TestCase):
         collector.proxy_monitor_poll_once(notify=True)
         self.assertEqual(sent, [])
 
-        # 2b) Running /proxies command must NOT prematurely flip alert state
+        # 2b) Running /stats_proxy command must NOT prematurely flip alert state
         main_msgs = []
+        collector.send_rich_message = lambda _html, **_kw: False
         collector.send_message = lambda text, reply_markup=None: (main_msgs.append(text), True)[1]
         collector.handle_proxies_command()
         self.assertEqual(len(main_msgs), 1)
-        self.assertIn("#proxyStatus", main_msgs[0])
+        self.assertIn("<b>Статистика прокси</b>", main_msgs[0])
+        self.assertIn("SLA за сегодня:", main_msgs[0])
         self.assertEqual(sent, [])
 
         # 3) Second consecutive failure on p1: fires #proxyConnectionLost
@@ -359,14 +367,124 @@ class ProxyMonitorTests(unittest.TestCase):
         collector.PROXY_CHAT_ID = ""
         self.assertEqual(collector.proxy_telegram_target(), ("main-bot-token", "-1001111111111"))
 
-    def test_kto_sh_wires_proxy_monitor_config_menu_and_build_v358(self):
-        self.assertIn('SCRIPT_BUILD="v358"', KTO)
-        self.assertEqual(collector.COLLECTOR_BUILD, "v358")
+    def test_stats_proxy_rich_and_plain_reports_include_sla_falls_and_downtime(self):
+        clock = [1700003600]
+        collector.now_ts = lambda: clock[0]
+        p1 = {
+            "key": "socks://198.51.100.1:11000#aaaa",
+            "protocol": "socks",
+            "name": "Gemini-CH-1",
+            "tags": ["Gemini-CH-1"],
+            "profiles": ["VLESS-Finland", "VLESS-Germany"],
+            "address": "198.51.100.1",
+            "port": 11000,
+            "user": "u1",
+            "pass": "p1",
+        }
+        p2 = {
+            "key": "socks://198.51.100.2:11000#bbbb",
+            "protocol": "socks",
+            "name": "Gemini-CH-2",
+            "tags": ["Gemini-CH-2"],
+            "profiles": ["VLESS-Finland"],
+            "address": "198.51.100.2",
+            "port": 11000,
+            "user": "u2",
+            "pass": "p2",
+        }
+        probe_state = {
+            p1["key"]: {"ok": True, "latency_ms": 180, "error": ""},
+            p2["key"]: {"ok": True, "latency_ms": 220, "error": ""},
+        }
+        collector.discover_proxies = lambda: ([p1, p2], True, "")
+        collector.probe_proxies_parallel = lambda proxies, timeout_sec=None: dict(probe_state)
+        collector.send_proxy_message = lambda text, reply_markup=None, thread_id=None: True
+
+        # Healthy poll -> p2 drops for 2 polls -> recovers after 120s -> p1 drops for 2 polls (still down)
+        collector.proxy_monitor_poll_once(notify=True)
+        probe_state[p2["key"]] = {"ok": False, "latency_ms": 0, "error": "таймаут (8с)"}
+        clock[0] += 60
+        collector.proxy_monitor_poll_once(notify=True)
+        clock[0] += 60
+        collector.proxy_monitor_poll_once(notify=True)
+        clock[0] += 120
+        probe_state[p2["key"]] = {"ok": True, "latency_ms": 200, "error": ""}
+        collector.proxy_monitor_poll_once(notify=True)
+
+        probe_state[p1["key"]] = {"ok": False, "latency_ms": 0, "error": "соединение отклонено"}
+        clock[0] += 60
+        collector.proxy_monitor_poll_once(notify=True)
+        clock[0] += 60
+        collector.proxy_monitor_poll_once(notify=True)
+
+        plain = collector.aggregate_proxy_message()
+        self.assertIn("<b>Статистика прокси</b>", plain)
+        self.assertIn("<b>Живо: 1/2</b>", plain)
+        self.assertIn("<b>SLA за сегодня:", plain)
+        self.assertIn("<b>Средний пинг: 200 мс</b>", plain)
+        self.assertIn("<b>Общее кол-во падений за сегодня: 2</b>", plain)
+        self.assertIn("<b>Топ лист прокси которые падали:</b>", plain)
+        self.assertIn("Gemini-CH-1: 1 раз", plain)
+        self.assertIn("Gemini-CH-2: 1 раз", plain)
+        self.assertIn("соединение отклонено", plain)
+
+        rich = collector.aggregate_proxy_rich_message()
+        self.assertIn("<h3>Статистика прокси</h3>", rich)
+        self.assertIn("<table bordered striped>", rich)
+        self.assertIn('<th align="center">Прокси</th>', rich)
+        self.assertIn('<th align="center">SLA</th>', rich)
+        self.assertIn("<h4>На данный момент</h4>", rich)
+        self.assertIn("<details><summary>Топ падений</summary>", rich)
+
+        # send_stats_proxy prefers rich, falls back to plain when rich fails, and routes to proxy target
+        rich_sent = []
+        plain_sent = []
+        collector.send_proxy_rich_message = lambda html_text, thread_id=None: (rich_sent.append((html_text, thread_id)), True)[1]
+        collector.send_proxy_message = lambda text, thread_id=None: (plain_sent.append((text, thread_id)), True)[1]
+        self.assertTrue(collector.send_stats_proxy(use_rich=True, proxy_target=True, thread_id="99"))
+        self.assertEqual(len(rich_sent), 1)
+        self.assertEqual(rich_sent[0][1], "99")
+        self.assertEqual(len(plain_sent), 0)
+
+        collector.send_proxy_rich_message = lambda html_text, thread_id=None: False
+        self.assertTrue(collector.send_stats_proxy(use_rich=True, proxy_target=True, thread_id="99"))
+        self.assertEqual(len(plain_sent), 1)
+        self.assertIn("<b>Статистика прокси</b>", plain_sent[0][0])
+
+    def test_proxy_bot_polling_guards_and_acl(self):
+        collector.PROXY_BOT_TOKEN = "different-token"
+        collector.BOT_TOKEN = "main-bot-token"
+        collector.PROXY_CHAT_ID = "-1002222222222"
+        collector.PROXY_BOT_POLLING = True
+        self.assertTrue(collector.proxy_bot_polling_enabled())
+
+        # Same token as main bot must NOT spawn duplicate poller
+        collector.PROXY_BOT_TOKEN = "main-bot-token"
+        self.assertFalse(collector.proxy_bot_polling_enabled())
+
+        # ACL allows ALLOWED_USER_ID or anonymous group admin, rejects other chats/users
+        self.assertTrue(collector.proxy_bot_message_allowed(
+            {"chat": {"id": -1002222222222}, "from": {"id": 646296998}}, "-1002222222222"
+        ))
+        self.assertTrue(collector.proxy_bot_message_allowed(
+            {"chat": {"id": -1002222222222}, "sender_chat": {"id": -1002222222222}}, "-1002222222222"
+        ))
+        self.assertFalse(collector.proxy_bot_message_allowed(
+            {"chat": {"id": -1002222222222}, "from": {"id": 123456}}, "-1002222222222"
+        ))
+        self.assertFalse(collector.proxy_bot_message_allowed(
+            {"chat": {"id": -1009999999999}, "from": {"id": 646296998}}, "-1002222222222"
+        ))
+
+    def test_kto_sh_wires_proxy_monitor_config_menu_and_build_v359(self):
+        self.assertIn('SCRIPT_BUILD="v359"', KTO)
+        self.assertEqual(collector.COLLECTOR_BUILD, "v359")
         for needle in (
             "KTO_COLLECTOR_PROXY_MONITOR_ENABLED",
             "KTO_COLLECTOR_PROXY_BOT_TOKEN",
             "KTO_COLLECTOR_PROXY_CHAT_ID",
             "KTO_COLLECTOR_PROXY_THREAD_ID",
+            "KTO_COLLECTOR_PROXY_BOT_POLLING",
             "KTO_COLLECTOR_PROXY_POLL_SEC",
             "KTO_COLLECTOR_PROXY_TIMEOUT_SEC",
             "KTO_COLLECTOR_PROXY_FAIL_CONFIRM",
