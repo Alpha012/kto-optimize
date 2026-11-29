@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import base64
+import concurrent.futures
 import html
 import hashlib
 import hmac
@@ -24,7 +26,7 @@ import uuid
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-COLLECTOR_BUILD = "v357"
+COLLECTOR_BUILD = "v358"
 CONFIG = os.environ.get("KTO_STATS_COLLECTOR_CONFIG", "/etc/kto-stats-collector.conf")
 
 
@@ -327,6 +329,37 @@ except Exception:
     ASN_TIMEOUT_SEC = 2
 if ASN_TIMEOUT_SEC < 1:
     ASN_TIMEOUT_SEC = 1
+PROXY_MONITOR_ENABLED = str(cfg.get("KTO_COLLECTOR_PROXY_MONITOR_ENABLED", "1")).strip().lower() in (
+    "1", "yes", "true", "on", "enabled",
+)
+PROXY_BOT_TOKEN = str(cfg.get("KTO_COLLECTOR_PROXY_BOT_TOKEN", "") or "").strip()
+PROXY_CHAT_ID = str(cfg.get("KTO_COLLECTOR_PROXY_CHAT_ID", "") or "").strip()
+PROXY_THREAD_ID = str(cfg.get("KTO_COLLECTOR_PROXY_THREAD_ID", "") or "").strip()
+try:
+    PROXY_POLL_SEC = int(cfg.get("KTO_COLLECTOR_PROXY_POLL_SEC", "60") or "60")
+except Exception:
+    PROXY_POLL_SEC = 60
+PROXY_POLL_SEC = max(15, min(PROXY_POLL_SEC, 3600))
+try:
+    PROXY_TIMEOUT_SEC = int(cfg.get("KTO_COLLECTOR_PROXY_TIMEOUT_SEC", "8") or "8")
+except Exception:
+    PROXY_TIMEOUT_SEC = 8
+PROXY_TIMEOUT_SEC = max(2, min(PROXY_TIMEOUT_SEC, 30))
+try:
+    PROXY_FAIL_CONFIRM = int(cfg.get("KTO_COLLECTOR_PROXY_FAIL_CONFIRM", "2") or "2")
+except Exception:
+    PROXY_FAIL_CONFIRM = 2
+PROXY_FAIL_CONFIRM = max(1, min(PROXY_FAIL_CONFIRM, 10))
+PROXY_PROBE_HOST = str(cfg.get("KTO_COLLECTOR_PROXY_PROBE_HOST", "www.google.com") or "www.google.com").strip() or "www.google.com"
+try:
+    PROXY_PROBE_PORT = int(cfg.get("KTO_COLLECTOR_PROXY_PROBE_PORT", "443") or "443")
+except Exception:
+    PROXY_PROBE_PORT = 443
+PROXY_PROBE_PORT = max(1, min(PROXY_PROBE_PORT, 65535))
+PROXY_PROBE_PATH = str(cfg.get("KTO_COLLECTOR_PROXY_PROBE_PATH", "/generate_204") or "/generate_204").strip() or "/generate_204"
+if not PROXY_PROBE_PATH.startswith("/"):
+    PROXY_PROBE_PATH = "/" + PROXY_PROBE_PATH
+PROXY_STATIC_LIST = str(cfg.get("KTO_COLLECTOR_PROXY_STATIC_LIST", "") or "").strip()
 
 NODES_FILE = os.path.join(STATE_DIR, "nodes.json")
 FALLS_FILE = os.path.join(STATE_DIR, "falls.json")
@@ -341,6 +374,7 @@ BL_GROUPS_FILE = os.path.join(STATE_DIR, "bl_groups.json")
 STATS_OFF_FILE = os.path.join(STATE_DIR, "stats_off.json")
 ALERTS_OFF_FILE = os.path.join(STATE_DIR, "connection_alerts_off.json")
 REMNA_NODES_FILE = os.path.join(STATE_DIR, "remna_nodes.json")
+PROXY_STATE_FILE = os.path.join(STATE_DIR, "proxy_monitor.json")
 IP_LIMIT_FILE = os.path.join(STATE_DIR, "ip_limit.json")
 IP_LIMIT_DB_FILE = os.path.join(STATE_DIR, "ip_limit.sqlite")
 NETWORK_RATE_DB_FILE = os.path.join(STATE_DIR, "network_rate.sqlite")
@@ -359,6 +393,7 @@ BL_GROUP_STATE = {"groups": {}, "pending": {}}
 STATS_OFF_STATE = {"nodes": {}}
 ALERTS_OFF_STATE = {"nodes": {}}
 REMNA_NODE_STATE = {"nodes": {}}
+PROXY_STATE = {"proxies": {}, "last_poll_at": 0}
 UPDATE_STATE = {"current": {}, "results": {}, "local": {}, "retry_tokens": {}, "pending": {}}
 IP_NOTE_STATE = {"notes": {}, "pending": {}}
 REMOTE_CONTROL_STATE = {"paused": False, "paused_at": 0, "paused_by": ""}
@@ -1426,6 +1461,58 @@ def load_remna_node_state():
 
 def save_remna_node_state():
     atomic_write(REMNA_NODES_FILE, json.dumps(REMNA_NODE_STATE, ensure_ascii=False, indent=2, sort_keys=True))
+
+
+def load_proxy_state():
+    global PROXY_STATE
+    os.makedirs(STATE_DIR, exist_ok=True)
+    try:
+        with open(PROXY_STATE_FILE, "r", encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        raw_proxies = loaded.get("proxies") if isinstance(loaded, dict) else {}
+        if not isinstance(raw_proxies, dict):
+            raw_proxies = {}
+        clean_proxies = {}
+        for key, item in raw_proxies.items():
+            if not isinstance(item, dict):
+                continue
+            proxy_key = str(key or "").strip()[:160]
+            if not proxy_key:
+                continue
+            status = str(item.get("status") or "").strip().lower()
+            if status not in ("up", "down"):
+                status = "up"
+            tags = [clean_display_text(t)[:80] for t in (item.get("tags") or []) if clean_display_text(t)]
+            profiles = [clean_display_text(p)[:80] for p in (item.get("profiles") or []) if clean_display_text(p)]
+            clean_proxies[proxy_key] = {
+                "key": proxy_key,
+                "protocol": str(item.get("protocol") or "socks").strip().lower()[:16],
+                "name": clean_display_text(item.get("name") or (tags[0] if tags else proxy_key))[:120],
+                "tags": tags[:16],
+                "profiles": profiles[:64],
+                "address": clean_display_text(item.get("address") or "")[:160],
+                "port": int(item.get("port") or 0),
+                "status": status,
+                "fail_streak": max(0, int(item.get("fail_streak") or 0)),
+                "first_fail_at": max(0, int(item.get("first_fail_at") or 0)),
+                "down_since": max(0, int(item.get("down_since") or 0)),
+                "last_ok_at": max(0, int(item.get("last_ok_at") or 0)),
+                "last_check_at": max(0, int(item.get("last_check_at") or 0)),
+                "latency_ms": max(0, int(item.get("latency_ms") or 0)),
+                "last_error": clean_display_text(item.get("last_error") or "")[:240],
+                "alerted_status": str(item.get("alerted_status") or "").strip().lower()[:16],
+                "alerted_at": max(0, int(item.get("alerted_at") or 0)),
+            }
+        PROXY_STATE = {
+            "proxies": clean_proxies,
+            "last_poll_at": max(0, int(loaded.get("last_poll_at") or 0)) if isinstance(loaded, dict) else 0,
+        }
+    except Exception:
+        PROXY_STATE = {"proxies": {}, "last_poll_at": 0}
+
+
+def save_proxy_state():
+    atomic_write(PROXY_STATE_FILE, json.dumps(PROXY_STATE, ensure_ascii=False, indent=2, sort_keys=True))
 
 
 def clean_update_result(item):
@@ -2981,10 +3068,11 @@ def build_number(value):
         return 0
 
 
-def tg_call(method, data=None, timeout=25):
-    if not BOT_TOKEN:
+def tg_call_with_token(bot_token, method, data=None, timeout=25):
+    token = str(bot_token or "").strip()
+    if not token:
         raise RuntimeError("telegram bot token is empty")
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    url = f"https://api.telegram.org/bot{token}/{method}"
     encoded = urllib.parse.urlencode(data or {}).encode("utf-8")
     req = urllib.request.Request(url, data=encoded, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -2995,26 +3083,67 @@ def tg_call(method, data=None, timeout=25):
     return parsed
 
 
-def send_message(text, reply_markup=None):
-    if not CHAT_ID:
+def tg_call(method, data=None, timeout=25):
+    return tg_call_with_token(BOT_TOKEN, method, data=data, timeout=timeout)
+
+
+def strip_tg_emoji_tags(text):
+    return re.sub(r"<tg-emoji\b[^>]*>(.*?)</tg-emoji>", r"\1", str(text or ""), flags=re.DOTALL)
+
+
+def send_message_to(bot_token, chat_id, text, reply_markup=None, fallback_plain_emoji=False, thread_id=""):
+    target_chat = str(chat_id or "").strip()
+    if not target_chat:
         log("telegram chat id is empty")
         return False
+    payload = {
+        "chat_id": target_chat,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": "true",
+    }
+    thread_val = str(thread_id or "").strip()
+    if thread_val and thread_val.isdigit():
+        payload["message_thread_id"] = thread_val
+    if reply_markup is not None:
+        payload["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
     try:
-        payload = {
-            "chat_id": CHAT_ID,
-            "text": text,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": "true",
-        }
-        if reply_markup is not None:
-            payload["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
-        result = tg_call("sendMessage", payload)
+        result = tg_call_with_token(bot_token, "sendMessage", payload)
         msg = result.get("result", {})
         log(f"telegram sent message_id={msg.get('message_id')} chat_id={msg.get('chat', {}).get('id')}")
         return msg or True
     except Exception as exc:
+        if fallback_plain_emoji and "<tg-emoji" in str(text or ""):
+            try:
+                plain_payload = dict(payload)
+                plain_payload["text"] = strip_tg_emoji_tags(text)
+                result = tg_call_with_token(bot_token, "sendMessage", plain_payload)
+                msg = result.get("result", {})
+                log(f"telegram sent fallback message_id={msg.get('message_id')} chat_id={msg.get('chat', {}).get('id')}")
+                return msg or True
+            except Exception as retry_exc:
+                log(f"telegram send failed (fallback): {retry_exc}")
+                return False
         log(f"telegram send failed: {exc}")
         return False
+
+
+def send_message(text, reply_markup=None):
+    return send_message_to(BOT_TOKEN, CHAT_ID, text, reply_markup=reply_markup)
+
+
+def proxy_telegram_target():
+    token = str(PROXY_BOT_TOKEN or BOT_TOKEN or "").strip()
+    chat = str(PROXY_CHAT_ID or CHAT_ID or "").strip()
+    return token, chat
+
+
+def send_proxy_message(text, reply_markup=None):
+    token, chat = proxy_telegram_target()
+    if not token or not chat:
+        log("proxy telegram target is empty")
+        return False
+    return send_message_to(token, chat, text, reply_markup=reply_markup, fallback_plain_emoji=True, thread_id=PROXY_THREAD_ID)
 
 
 def send_rich_message(rich_html, reply_markup=None):
@@ -8997,6 +9126,682 @@ def remna_node_loop():
             time.sleep(max(10, min(REMNA_NODE_POLL_SEC, 60)))
 
 
+SOCKS5_REPLY_REASONS = {
+    1: "SOCKS5: внутренняя ошибка сервера",
+    2: "SOCKS5: запрещено правилами прокси",
+    3: "SOCKS5: сеть недоступна",
+    4: "SOCKS5: целевой хост недоступен",
+    5: "SOCKS5: соединение отклонено целью",
+    6: "SOCKS5: истек TTL",
+    7: "SOCKS5: команда не поддерживается",
+    8: "SOCKS5: тип адреса не поддерживается",
+}
+
+
+def remna_profiles_payload(payload):
+    if isinstance(payload, list):
+        return payload
+    if not isinstance(payload, dict):
+        return []
+    for key in ("configProfiles", "config_profiles", "profiles", "response", "data", "items", "result"):
+        value = payload.get(key)
+        if isinstance(value, list):
+            return value
+        if isinstance(value, dict):
+            nested = remna_profiles_payload(value)
+            if nested:
+                return nested
+    return []
+
+
+def remna_get_config_profiles():
+    payload = remna_api_call("/api/config-profiles")
+    return [item for item in remna_profiles_payload(payload) if isinstance(item, dict)]
+
+
+def proxy_identity_key(protocol, address, port, user=""):
+    proto = "socks" if str(protocol or "").strip().lower() in ("socks", "socks5") else str(protocol or "").strip().lower()
+    host = str(address or "").strip().lower().strip("[]")
+    key = f"{proto}://{host}:{int(port)}"
+    if user:
+        digest = hashlib.sha256(str(user).encode("utf-8")).hexdigest()[:8]
+        key = f"{key}#{digest}"
+    return key
+
+
+def _register_proxy_target(targets, protocol, address, port, user="", password="", tag="", profile=""):
+    proto = str(protocol or "").strip().lower()
+    if proto == "socks5":
+        proto = "socks"
+    if proto not in ("socks", "http"):
+        return
+    host = str(address or "").strip().strip("[]")
+    try:
+        port_num = int(port)
+    except Exception:
+        return
+    if not host or port_num < 1 or port_num > 65535:
+        return
+    user_str = str(user or "")
+    pass_str = str(password or "")
+    key = proxy_identity_key(proto, host, port_num, user_str)
+    tag_clean = clean_display_text(tag or "")[:80]
+    profile_clean = clean_display_text(profile or "")[:80]
+    existing = targets.get(key)
+    if existing is None:
+        existing = {
+            "key": key,
+            "protocol": proto,
+            "address": host,
+            "port": port_num,
+            "user": user_str,
+            "pass": pass_str,
+            "tags": [],
+            "profiles": [],
+        }
+        targets[key] = existing
+    else:
+        if not existing.get("pass") and pass_str:
+            existing["pass"] = pass_str
+    if tag_clean and tag_clean not in existing["tags"]:
+        existing["tags"].append(tag_clean)
+    if profile_clean and profile_clean not in existing["profiles"]:
+        existing["profiles"].append(profile_clean)
+
+
+def extract_remna_proxies(profiles):
+    targets = {}
+    for profile in profiles or []:
+        if not isinstance(profile, dict):
+            continue
+        profile_name = clean_display_text(profile.get("name") or profile.get("uuid") or "")
+        cfg_obj = profile.get("config")
+        if isinstance(cfg_obj, str):
+            try:
+                cfg_obj = json.loads(cfg_obj)
+            except Exception:
+                cfg_obj = None
+        if not isinstance(cfg_obj, dict):
+            continue
+        outbounds = cfg_obj.get("outbounds") or []
+        if not isinstance(outbounds, list):
+            continue
+        for outbound in outbounds:
+            if not isinstance(outbound, dict):
+                continue
+            proto = str(outbound.get("protocol") or "").strip().lower()
+            if proto not in ("socks", "socks5", "http"):
+                continue
+            tag = clean_display_text(outbound.get("tag") or "")
+            settings = outbound.get("settings")
+            if not isinstance(settings, dict):
+                continue
+            if settings.get("address") and settings.get("port"):
+                _register_proxy_target(
+                    targets,
+                    proto,
+                    settings.get("address"),
+                    settings.get("port"),
+                    settings.get("user") or "",
+                    settings.get("pass") or settings.get("password") or "",
+                    tag=tag,
+                    profile=profile_name,
+                )
+            servers = settings.get("servers")
+            if isinstance(servers, list):
+                for srv in servers:
+                    if not isinstance(srv, dict):
+                        continue
+                    users = srv.get("users")
+                    user_val = ""
+                    pass_val = ""
+                    if isinstance(users, list) and users and isinstance(users[0], dict):
+                        user_val = users[0].get("user") or ""
+                        pass_val = users[0].get("pass") or users[0].get("password") or ""
+                    _register_proxy_target(
+                        targets,
+                        proto,
+                        srv.get("address"),
+                        srv.get("port"),
+                        user_val,
+                        pass_val,
+                        tag=tag,
+                        profile=profile_name,
+                    )
+    return targets
+
+
+def parse_static_proxies(raw_value):
+    targets = {}
+    text = str(raw_value or "").strip()
+    if not text:
+        return targets
+    for raw_entry in re.split(r"[\r\n;,]+", text):
+        entry = raw_entry.strip()
+        if not entry or entry.startswith("#"):
+            continue
+        tag = ""
+        spec = entry
+        if "=" in entry and "://" not in entry.split("=", 1)[0]:
+            tag, spec = entry.split("=", 1)
+            tag = tag.strip()
+            spec = spec.strip()
+        if "://" in spec:
+            parsed = urllib.parse.urlparse(spec)
+            proto = (parsed.scheme or "socks").lower()
+            host = parsed.hostname or ""
+            port = parsed.port or 0
+            user = urllib.parse.unquote(parsed.username or "")
+            password = urllib.parse.unquote(parsed.password or "")
+            _register_proxy_target(targets, proto, host, port, user, password, tag=tag or f"{host}:{port}", profile="static")
+            continue
+        parts = spec.split(":")
+        if len(parts) == 2:
+            host, port = parts
+            _register_proxy_target(targets, "socks", host, port, "", "", tag=tag or f"{host}:{port}", profile="static")
+        elif len(parts) >= 4:
+            host, port, user = parts[0], parts[1], parts[2]
+            password = ":".join(parts[3:])
+            _register_proxy_target(targets, "socks", host, port, user, password, tag=tag or f"{host}:{port}", profile="static")
+    return targets
+
+
+def finalize_proxy_targets(targets):
+    items = []
+    for item in targets.values():
+        tags = sorted(item.get("tags") or [], key=natural_sort_key)
+        profiles = sorted(item.get("profiles") or [], key=natural_sort_key)
+        name = tags[0] if tags else f"{item.get('address')}:{item.get('port')}"
+        entry = dict(item)
+        entry["tags"] = tags
+        entry["profiles"] = profiles
+        entry["name"] = name
+        items.append(entry)
+    items.sort(key=lambda entry: (natural_sort_key(entry.get("name") or ""), entry.get("address") or "", int(entry.get("port") or 0)))
+    return items
+
+
+def discover_proxies():
+    targets = {}
+    remna_ok = False
+    remna_error = ""
+    if remna_api_enabled():
+        try:
+            profiles = remna_get_config_profiles()
+            targets = extract_remna_proxies(profiles)
+            remna_ok = True
+        except Exception as exc:
+            remna_error = str(exc)
+            log(f"proxy monitor remna discovery failed: {exc}")
+    static_targets = parse_static_proxies(PROXY_STATIC_LIST)
+    for key, item in static_targets.items():
+        _register_proxy_target(
+            targets,
+            item["protocol"],
+            item["address"],
+            item["port"],
+            item["user"],
+            item["pass"],
+            tag=item["tags"][0] if item["tags"] else "",
+            profile="static",
+        )
+    complete = (remna_ok or not remna_api_enabled())
+    return finalize_proxy_targets(targets), complete, remna_error
+
+
+def _recv_exact(sock, count):
+    chunks = bytearray()
+    while len(chunks) < count:
+        chunk = sock.recv(count - len(chunks))
+        if not chunk:
+            raise EOFError("прокси закрыл соединение")
+        chunks.extend(chunk)
+    return bytes(chunks)
+
+
+def _format_proxy_probe_error(exc, timeout_sec):
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return f"таймаут ({int(timeout_sec)}с)"
+    if isinstance(exc, ConnectionRefusedError):
+        return "соединение отклонено"
+    if isinstance(exc, (ConnectionResetError, BrokenPipeError)):
+        return "соединение сброшено"
+    if isinstance(exc, EOFError):
+        return str(exc) or "прокси закрыл соединение"
+    if isinstance(exc, ssl.SSLError):
+        reason = getattr(exc, "reason", None) or str(exc)
+        return f"TLS ошибка: {clean_display_text(reason)[:140]}"
+    if isinstance(exc, socket.gaierror):
+        return "ошибка DNS"
+    return clean_display_text(str(exc) or exc.__class__.__name__)[:180]
+
+
+def probe_proxy(proxy, timeout_sec=None, probe_host=None, probe_port=None, probe_path=None):
+    timeout_val = float(timeout_sec if timeout_sec is not None else PROXY_TIMEOUT_SEC)
+    target_host = str(probe_host or PROXY_PROBE_HOST).strip() or "www.google.com"
+    target_port = int(probe_port if probe_port is not None else PROXY_PROBE_PORT)
+    target_path = str(probe_path or PROXY_PROBE_PATH).strip() or "/generate_204"
+    if not target_path.startswith("/"):
+        target_path = "/" + target_path
+    proto = str(proxy.get("protocol") or "socks").strip().lower()
+    address = str(proxy.get("address") or "").strip()
+    port = int(proxy.get("port") or 0)
+    user = str(proxy.get("user") or "")
+    password = str(proxy.get("pass") or "")
+
+    t0 = time.monotonic()
+    raw_sock = None
+    tls_sock = None
+    try:
+        raw_sock = socket.create_connection((address, port), timeout=timeout_val)
+        raw_sock.settimeout(timeout_val)
+
+        if proto == "http":
+            req_lines = [
+                f"CONNECT {target_host}:{target_port} HTTP/1.1",
+                f"Host: {target_host}:{target_port}",
+            ]
+            if user or password:
+                token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+                req_lines.append(f"Proxy-Authorization: Basic {token}")
+            req_lines.append("")
+            req_lines.append("")
+            raw_sock.sendall("\r\n".join(req_lines).encode("ascii"))
+            buf = bytearray()
+            while b"\r\n\r\n" not in buf:
+                chunk = raw_sock.recv(1024)
+                if not chunk:
+                    raise EOFError("прокси закрыл соединение")
+                buf.extend(chunk)
+                if len(buf) > 16384:
+                    raise RuntimeError("слишком длинный ответ HTTP прокси")
+            status_line = bytes(buf).split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
+            parts = status_line.split()
+            code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+            if code != 200:
+                if code == 407:
+                    return {"ok": False, "latency_ms": 0, "status_code": code, "error": "HTTP прокси: ошибка авторизации (407)"}
+                return {"ok": False, "latency_ms": 0, "status_code": code, "error": f"HTTP CONNECT ошибка ({code or status_line[:40]})"}
+        else:
+            if user or password:
+                raw_sock.sendall(b"\x05\x02\x00\x02")
+            else:
+                raw_sock.sendall(b"\x05\x01\x00")
+            ver, method = _recv_exact(raw_sock, 2)
+            if ver != 5:
+                return {"ok": False, "latency_ms": 0, "status_code": 0, "error": f"неверный ответ SOCKS (версия {ver})"}
+            if method == 0xFF:
+                return {"ok": False, "latency_ms": 0, "status_code": 0, "error": "SOCKS5: метод авторизации отклонен"}
+            if method == 0x02:
+                u_bytes = user.encode("utf-8")[:255]
+                p_bytes = password.encode("utf-8")[:255]
+                raw_sock.sendall(b"\x01" + bytes([len(u_bytes)]) + u_bytes + bytes([len(p_bytes)]) + p_bytes)
+                auth_ver, auth_status = _recv_exact(raw_sock, 2)
+                if auth_ver != 1 or auth_status != 0:
+                    return {"ok": False, "latency_ms": 0, "status_code": 0, "error": "SOCKS5: ошибка авторизации"}
+            elif method != 0x00:
+                return {"ok": False, "latency_ms": 0, "status_code": 0, "error": f"SOCKS5: неподдерживаемый метод 0x{method:02x}"}
+
+            try:
+                packed_ip = socket.inet_aton(target_host)
+                connect_req = b"\x05\x01\x00\x01" + packed_ip + target_port.to_bytes(2, "big")
+            except OSError:
+                host_bytes = target_host.encode("ascii")[:255]
+                connect_req = b"\x05\x01\x00\x03" + bytes([len(host_bytes)]) + host_bytes + target_port.to_bytes(2, "big")
+            raw_sock.sendall(connect_req)
+            rver, rep, _rsv, atyp = _recv_exact(raw_sock, 4)
+            if rver != 5:
+                return {"ok": False, "latency_ms": 0, "status_code": 0, "error": f"SOCKS5: неверный ответ CONNECT (версия {rver})"}
+            if rep != 0:
+                reason = SOCKS5_REPLY_REASONS.get(rep, f"SOCKS5: ошибка CONNECT (0x{rep:02x})")
+                return {"ok": False, "latency_ms": 0, "status_code": 0, "error": reason}
+            if atyp == 1:
+                _recv_exact(raw_sock, 6)
+            elif atyp == 3:
+                dlen = _recv_exact(raw_sock, 1)[0]
+                _recv_exact(raw_sock, dlen + 2)
+            elif atyp == 4:
+                _recv_exact(raw_sock, 18)
+
+        if target_port == 443:
+            ctx = ssl.create_default_context()
+            tls_sock = ctx.wrap_socket(raw_sock, server_hostname=target_host)
+            tls_sock.settimeout(timeout_val)
+            io_sock = tls_sock
+        else:
+            io_sock = raw_sock
+
+        http_req = (
+            f"GET {target_path} HTTP/1.1\r\n"
+            f"Host: {target_host}\r\n"
+            "User-Agent: kto-proxy-monitor\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        io_sock.sendall(http_req)
+        resp_buf = bytearray()
+        while b"\r\n" not in resp_buf:
+            chunk = io_sock.recv(1024)
+            if not chunk:
+                raise EOFError("целевой сервер закрыл соединение")
+            resp_buf.extend(chunk)
+            if len(resp_buf) > 4096:
+                break
+        status_line = bytes(resp_buf).split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
+        parts = status_line.split()
+        code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        latency_ms = max(1, int(round((time.monotonic() - t0) * 1000)))
+        if 200 <= code < 400:
+            return {"ok": True, "latency_ms": latency_ms, "status_code": code, "error": ""}
+        return {"ok": False, "latency_ms": latency_ms, "status_code": code, "error": f"HTTP {code or status_line[:40]}"}
+    except Exception as exc:
+        return {"ok": False, "latency_ms": 0, "status_code": 0, "error": _format_proxy_probe_error(exc, timeout_val)}
+    finally:
+        for sock_obj in (tls_sock, raw_sock):
+            if sock_obj is not None:
+                try:
+                    sock_obj.close()
+                except Exception:
+                    pass
+
+
+def probe_proxies_parallel(proxies, timeout_sec=None):
+    results = {}
+    if not proxies:
+        return results
+    workers = max(1, min(8, len(proxies)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        future_map = {pool.submit(probe_proxy, item, timeout_sec): item["key"] for item in proxies}
+        for future in concurrent.futures.as_completed(future_map):
+            key = future_map[future]
+            try:
+                results[key] = future.result()
+            except Exception as exc:
+                results[key] = {"ok": False, "latency_ms": 0, "status_code": 0, "error": _format_proxy_probe_error(exc, timeout_sec or PROXY_TIMEOUT_SEC)}
+    return results
+
+
+def format_proxy_profiles_summary(profiles):
+    clean = [clean_display_text(p) for p in (profiles or []) if clean_display_text(p)]
+    if not clean:
+        return "-"
+    if len(clean) <= 3:
+        return ", ".join(clean)
+    return f"{len(clean)} шт. ({', '.join(clean[:3])}, ...)"
+
+
+def proxy_alert_message(kind, info, alive_count=0, total_count=0):
+    info = info if isinstance(info, dict) else {}
+    name = clean_display_text(info.get("name") or info.get("key") or "unknown")
+    address = f"{clean_display_text(info.get('address') or '-')}:{int(info.get('port') or 0)}"
+    profiles_label = format_proxy_profiles_summary(info.get("profiles") or [])
+    pool_label = f"{int(alive_count)}/{int(total_count)}" if total_count > 0 else "-"
+
+    if kind == "up":
+        latency_ms = int(info.get("latency_ms") or 0)
+        downtime_sec = int(info.get("downtime_sec") or 0)
+        lines = [
+            f"{RESTORED_EMOJI} #proxyConnectionRestored",
+            "<b>Прокси восстановлен</b>",
+            ALERT_SEPARATOR,
+            detail_line("Прокси", name),
+            detail_line("Адрес", address),
+        ]
+        if latency_ms > 0:
+            lines.append(detail_line("Задержка", f"{latency_ms} мс"))
+        if downtime_sec > 0:
+            lines.append(detail_line("Простой", format_duration_ru(downtime_sec)))
+        lines.append(detail_line("Профили", profiles_label))
+        if total_count > 0:
+            lines.append(detail_line("Живых в пуле", pool_label))
+        return "\n".join(lines)
+
+    reason = clean_display_text(info.get("last_error") or "нет ответа")
+    last_ok_at = int(info.get("last_ok_at") or 0)
+    lines = [
+        f"{LOST_EMOJI} #proxyConnectionLost",
+        "<b>Прокси недоступен</b>",
+        ALERT_SEPARATOR,
+        detail_line("Прокси", name),
+        detail_line("Адрес", address),
+        detail_line("Причина", reason),
+    ]
+    if last_ok_at > 0:
+        lines.append(detail_line("Последний OK", fmt_time(last_ok_at)))
+    lines.append(detail_line("Профили", profiles_label))
+    if total_count > 0:
+        lines.append(detail_line("Живых в пуле", pool_label))
+    if total_count > 0 and alive_count == 0:
+        lines.append(detail_line("Внимание", "Все прокси недоступны, трафик уходит в fallback!"))
+    return "\n".join(lines)
+
+
+def proxy_status_report_message(items=None, poll_ts=0):
+    if items is None:
+        with LOCK:
+            items = [dict(v) for v in PROXY_STATE.get("proxies", {}).values()]
+            poll_ts = int(PROXY_STATE.get("last_poll_at") or 0)
+    items = sorted(items, key=lambda item: (natural_sort_key(item.get("name") or ""), item.get("address") or "", int(item.get("port") or 0)))
+    total = len(items)
+    alive = sum(1 for item in items if item.get("status") == "up")
+    header_emoji = RESTORED_EMOJI if (total > 0 and alive == total) else LOST_EMOJI
+    lines = [
+        f"{header_emoji} #proxyStatus",
+        "<b>Статус прокси</b>",
+        ALERT_SEPARATOR,
+        detail_line("Живых", f"{alive}/{total}"),
+        detail_line("Проверка", f"{PROXY_PROBE_HOST}:{PROXY_PROBE_PORT}{PROXY_PROBE_PATH}"),
+    ]
+    if poll_ts > 0:
+        lines.append(detail_line("Обновлено", fmt_time(poll_ts)))
+    if not items:
+        lines += ["", "<i>Прокси в профилях Remnawave и конфиге не найдены.</i>"]
+        return "\n".join(lines)
+    now = now_ts()
+    rows = []
+    for item in items:
+        name = html.escape(clean_display_text(item.get("name") or item.get("key") or "unknown"))
+        addr = html.escape(f"{clean_display_text(item.get('address') or '-')}:{int(item.get('port') or 0)}")
+        if item.get("status") == "up":
+            latency = int(item.get("latency_ms") or 0)
+            lat_str = f"{latency} мс" if latency > 0 else "OK"
+            rows.append(f"❇️ <b>{name}</b> — <code>{addr}</code> • {lat_str}")
+        else:
+            down_since = int(item.get("down_since") or 0)
+            down_dur = f" ({format_duration_ru(max(1, now - down_since))})" if down_since > 0 else ""
+            err = html.escape(clean_display_text(item.get("last_error") or "недоступен"))
+            rows.append(f"🚨 <b>{name}</b> — <code>{addr}</code> • недоступен{down_dur} — {err}")
+    lines += ["", "<blockquote>" + "\n".join(rows) + "</blockquote>"]
+    return "\n".join(lines)
+
+
+def alert_proxy(kind, info, alive_count=0, total_count=0):
+    return send_proxy_message(proxy_alert_message(kind, info, alive_count=alive_count, total_count=total_count))
+
+
+def proxy_monitor_enabled():
+    if not PROXY_MONITOR_ENABLED:
+        return False
+    token, chat = proxy_telegram_target()
+    if not token or not chat:
+        return False
+    return bool(remna_api_enabled() or PROXY_STATIC_LIST)
+
+
+def proxy_monitor_poll_once(notify=True):
+    ts = now_ts()
+    discovered, complete, remna_error = discover_proxies()
+    if not discovered:
+        if complete:
+            with LOCK:
+                PROXY_STATE["proxies"] = {}
+                PROXY_STATE["last_poll_at"] = ts
+                save_proxy_state()
+        return {"total": 0, "alive": 0, "down": 0, "alerts": 0, "error": remna_error, "items": []}
+
+    probe_results = probe_proxies_parallel(discovered)
+    alerts = []
+    current_keys = set()
+    with LOCK:
+        state_map = PROXY_STATE.setdefault("proxies", {})
+        for item in discovered:
+            key = item["key"]
+            current_keys.add(key)
+            old = state_map.get(key) if isinstance(state_map.get(key), dict) else {}
+            prev_status = str(old.get("status") or "").strip().lower()
+            probe = probe_results.get(key) or {"ok": False, "latency_ms": 0, "error": "нет результата проверки"}
+            record = {
+                "key": key,
+                "protocol": item["protocol"],
+                "name": item["name"],
+                "tags": list(item.get("tags") or []),
+                "profiles": list(item.get("profiles") or []),
+                "address": item["address"],
+                "port": int(item["port"]),
+                "status": prev_status or "up",
+                "fail_streak": int(old.get("fail_streak") or 0),
+                "first_fail_at": int(old.get("first_fail_at") or 0),
+                "down_since": int(old.get("down_since") or 0),
+                "last_ok_at": int(old.get("last_ok_at") or 0),
+                "last_check_at": ts,
+                "latency_ms": int(old.get("latency_ms") or 0),
+                "last_error": str(old.get("last_error") or ""),
+                "alerted_status": str(old.get("alerted_status") or ""),
+                "alerted_at": int(old.get("alerted_at") or 0),
+            }
+            if probe.get("ok"):
+                was_down = prev_status == "down"
+                downtime_sec = max(0, ts - int(old.get("down_since") or ts)) if was_down else 0
+                record["status"] = "up"
+                record["fail_streak"] = 0
+                record["first_fail_at"] = 0
+                record["down_since"] = 0
+                record["last_ok_at"] = ts
+                record["latency_ms"] = int(probe.get("latency_ms") or 0)
+                record["last_error"] = ""
+                if was_down:
+                    record["alerted_status"] = "up"
+                    record["alerted_at"] = ts
+                    snap = dict(record)
+                    snap["downtime_sec"] = downtime_sec
+                    alerts.append(("up", snap))
+            else:
+                streak = int(old.get("fail_streak") or 0) + 1
+                first_fail = int(old.get("first_fail_at") or 0) or ts
+                record["fail_streak"] = streak
+                record["first_fail_at"] = first_fail
+                record["latency_ms"] = 0
+                record["last_error"] = clean_display_text(probe.get("error") or "нет ответа")[:240]
+                if prev_status == "down":
+                    record["status"] = "down"
+                    record["down_since"] = int(old.get("down_since") or first_fail)
+                elif streak >= PROXY_FAIL_CONFIRM:
+                    record["status"] = "down"
+                    record["down_since"] = first_fail
+                    record["alerted_status"] = "down"
+                    record["alerted_at"] = ts
+                    alerts.append(("down", dict(record)))
+                else:
+                    record["status"] = prev_status or "up"
+            state_map[key] = record
+
+        if complete:
+            for key in list(state_map.keys()):
+                if key not in current_keys:
+                    state_map.pop(key, None)
+        PROXY_STATE["last_poll_at"] = ts
+        save_proxy_state()
+        snapshot_items = [dict(state_map[k]) for k in current_keys if k in state_map]
+
+    total = len(snapshot_items)
+    alive = sum(1 for item in snapshot_items if item.get("status") == "up")
+    down = total - alive
+    if notify:
+        for kind, info in alerts:
+            log(f"proxy {kind}: {info.get('name')} ({info.get('address')}:{info.get('port')}) alive={alive}/{total}")
+            alert_proxy(kind, info, alive_count=alive, total_count=total)
+    return {
+        "total": total,
+        "alive": alive,
+        "down": down,
+        "alerts": len(alerts),
+        "error": remna_error,
+        "items": snapshot_items,
+        "poll_ts": ts,
+    }
+
+
+def proxy_monitor_loop():
+    while True:
+        try:
+            if proxy_monitor_enabled():
+                proxy_monitor_poll_once(notify=True)
+            time.sleep(PROXY_POLL_SEC)
+        except Exception as exc:
+            log(f"proxy monitor failed: {exc}")
+            time.sleep(max(15, min(PROXY_POLL_SEC, 60)))
+
+
+def proxy_monitor_live_snapshot():
+    discovered, _complete, remna_error = discover_proxies()
+    ts = now_ts()
+    if not discovered:
+        return {"items": [], "poll_ts": ts, "error": remna_error}
+    probe_results = probe_proxies_parallel(discovered)
+    with LOCK:
+        state_map = dict(PROXY_STATE.get("proxies") or {})
+    items = []
+    for item in discovered:
+        key = item["key"]
+        old = state_map.get(key) if isinstance(state_map.get(key), dict) else {}
+        probe = probe_results.get(key) or {"ok": False, "latency_ms": 0, "error": "нет результата"}
+        is_ok = bool(probe.get("ok"))
+        items.append({
+            "key": key,
+            "protocol": item["protocol"],
+            "name": item["name"],
+            "address": item["address"],
+            "port": int(item["port"]),
+            "profiles": list(item.get("profiles") or []),
+            "status": "up" if is_ok else "down",
+            "latency_ms": int(probe.get("latency_ms") or 0) if is_ok else 0,
+            "last_error": "" if is_ok else str(probe.get("error") or "недоступен"),
+            "down_since": 0 if is_ok else int(old.get("down_since") or old.get("first_fail_at") or 0),
+        })
+    return {"items": items, "poll_ts": ts, "error": remna_error}
+
+
+def handle_proxies_command():
+    snapshot = proxy_monitor_live_snapshot()
+    send_message(proxy_status_report_message(snapshot.get("items") or [], poll_ts=snapshot.get("poll_ts") or now_ts()))
+
+
+def proxy_monitor_cli(argv):
+    if not argv or argv[0] not in ("--proxy-status", "--proxy-test"):
+        return None
+    load_proxy_state()
+    snapshot = proxy_monitor_live_snapshot()
+    items = snapshot.get("items") or []
+    remna_error = snapshot.get("error") or ""
+    ts = snapshot.get("poll_ts") or now_ts()
+    if remna_error and not items:
+        print(f"error\tRemnawave API: {remna_error}", file=sys.stderr)
+        return 2
+    alive = sum(1 for entry in items if entry["status"] == "up")
+    total = len(items)
+    for entry in items:
+        state_str = f"OK ({entry['latency_ms']} ms)" if entry["status"] == "up" else f"DOWN ({entry['last_error']})"
+        print(f"{entry['name']}\t{entry['address']}:{entry['port']}\t{state_str}\tprofiles={len(entry['profiles'])}")
+    print(f"SUMMARY\talive={alive}/{total}")
+    if argv[0] == "--proxy-test":
+        sent = send_proxy_message(proxy_status_report_message(items, poll_ts=ts))
+        if not sent:
+            print("error\tНе удалось отправить сообщение в Telegram (проверь PROXY_BOT_TOKEN / PROXY_CHAT_ID)", file=sys.stderr)
+            return 1
+        print("telegram\tsent")
+        return 0
+    return 0 if (total > 0 and alive == total) else (0 if total == 0 else 1)
+
+
 def update_node(payload, remote_ip=""):
     raw_id = clean_display_text(payload.get("id") or "")[:160]
     hostname_value = clean_display_text(payload.get("hostname") or "")[:255]
@@ -13900,6 +14705,7 @@ BOT_HELP_SECTIONS = (
         ("/ip_enable_force <машина>", "То же, что /ip_enable; блокировки отключены."),
     )),
     ("Проверка и диалоги", (
+        ("/proxies", "Проверить и показать статус прокси из Remnawave."),
         ("/down <машина>", "Отправить тестовый lost-алерт."),
         ("/up <машина>", "Отправить тестовый restored-алерт."),
         ("/emoji <premium emoji>", "Получить ID premium emoji и готовый тег."),
@@ -14095,6 +14901,8 @@ def bot_loop():
                     handle_ip_enable(text, force=False)
                 elif chat_id == str(CHAT_ID) and from_id == ALLOWED_USER_ID and command == "/ip_enable_force":
                     handle_ip_enable(text, force=True)
+                elif chat_id == str(CHAT_ID) and from_id == ALLOWED_USER_ID and command == "/proxies":
+                    handle_proxies_command()
                 elif chat_id == str(CHAT_ID) and from_id == ALLOWED_USER_ID and command == "/down":
                     handle_test_alert(text, "down")
                 elif chat_id == str(CHAT_ID) and from_id == ALLOWED_USER_ID and command == "/up":
@@ -14147,6 +14955,7 @@ def main():
     load_stats_off_state()
     load_alerts_off_state()
     load_remna_node_state()
+    load_proxy_state()
     load_update_state()
     load_remote_control_state()
     load_ip_note_state()
@@ -14161,6 +14970,7 @@ def main():
     threading.Thread(target=offline_loop, daemon=True).start()
     threading.Thread(target=ip_limit_penalty_loop, daemon=True).start()
     threading.Thread(target=remna_node_loop, daemon=True).start()
+    threading.Thread(target=proxy_monitor_loop, daemon=True).start()
     threading.Thread(target=remna_ip_limit_loop, daemon=True).start()
     threading.Thread(target=bot_loop, daemon=True).start()
     if DAILY_REPORT_TIME:
@@ -14174,6 +14984,8 @@ if __name__ == "__main__":
     cli_status = dashboard_cli(sys.argv[1:])
     if cli_status is None:
         cli_status = connection_alerts_cli(sys.argv[1:])
+    if cli_status is None:
+        cli_status = proxy_monitor_cli(sys.argv[1:])
     if cli_status is None:
         main()
     else:

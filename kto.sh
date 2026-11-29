@@ -7,7 +7,7 @@ IFS=$'\n\t'
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 KTO_RAW_BASE="${KTO_RAW_BASE:-https://raw.githubusercontent.com/Alpha012/kto-optimize/main}"
 SCRIPT_VERSION="1.4.8.8"
-SCRIPT_BUILD="v357"
+SCRIPT_BUILD="v358"
 NODE_PORT="${KTO_NODE_PORT:-1488}"
 PANEL_IP="${KTO_PANEL_IP:-64.188.91.72}"
 WARP_INSTALL_URL="${KTO_WARP_INSTALL_URL:-https://raw.githubusercontent.com/tagashi666/vps-warp/main/warp_install.sh}"
@@ -169,6 +169,13 @@ REMNA_OFFLINE_LOG_GRACE_SEC_DEFAULT="${KTO_COLLECTOR_REMNA_OFFLINE_LOG_GRACE_SEC
 ASN_LOOKUP_ENABLED_DEFAULT="${KTO_COLLECTOR_ASN_LOOKUP_ENABLED_DEFAULT:-1}"
 ASN_CACHE_SEC_DEFAULT="${KTO_COLLECTOR_ASN_CACHE_SEC_DEFAULT:-604800}"
 ASN_TIMEOUT_SEC_DEFAULT="${KTO_COLLECTOR_ASN_TIMEOUT_SEC_DEFAULT:-2}"
+PROXY_MONITOR_ENABLED_DEFAULT="${KTO_COLLECTOR_PROXY_MONITOR_ENABLED_DEFAULT:-1}"
+PROXY_POLL_SEC_DEFAULT="${KTO_COLLECTOR_PROXY_POLL_SEC_DEFAULT:-60}"
+PROXY_TIMEOUT_SEC_DEFAULT="${KTO_COLLECTOR_PROXY_TIMEOUT_SEC_DEFAULT:-8}"
+PROXY_FAIL_CONFIRM_DEFAULT="${KTO_COLLECTOR_PROXY_FAIL_CONFIRM_DEFAULT:-2}"
+PROXY_PROBE_HOST_DEFAULT="${KTO_COLLECTOR_PROXY_PROBE_HOST_DEFAULT:-www.google.com}"
+PROXY_PROBE_PORT_DEFAULT="${KTO_COLLECTOR_PROXY_PROBE_PORT_DEFAULT:-443}"
+PROXY_PROBE_PATH_DEFAULT="${KTO_COLLECTOR_PROXY_PROBE_PATH_DEFAULT:-/generate_204}"
 SPEEDTEST_TIMEOUT="${KTO_SPEEDTEST_TIMEOUT:-240}"
 SPEEDTEST_DOWNLOAD_TIMEOUT="${KTO_SPEEDTEST_DOWNLOAD_TIMEOUT:-180}"
 SPEEDTEST_RU_URL="${KTO_SPEEDTEST_RU_URL:-https://bench.tlab.pw/bench.sh}"
@@ -5985,7 +5992,7 @@ ensure_haproxy_firewall_guard() {
     [[ -n "$listener_ports" ]] || return 0
 
     if "${SUDO[@]}" test -x "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null &&
-        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v357"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
+        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v358"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
         manager_current=1
     fi
     if "${SUDO[@]}" test -s "$HAPROXY_FIREWALL_UNIT" 2>/dev/null &&
@@ -5998,7 +6005,7 @@ ensure_haproxy_firewall_guard() {
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-KTO_HAPROXY_FIREWALL_BUILD="v357"
+KTO_HAPROXY_FIREWALL_BUILD="v358"
 CONFIG="${KTO_HAPROXY_CONFIG:-/etc/haproxy/haproxy.cfg}"
 
 command -v ufw >/dev/null 2>&1 || exit 0
@@ -14800,9 +14807,11 @@ install_stats_collector() {
     local listen_host listen_port secret bot_token chat_id allowed_user stale_sec wl_offline_confirm_sec bl_stale_sec bl_offline_confirm_sec bl_stale_fallback_sec bl_push_interval_sec push_miss_window_sec push_miss_threshold push_miss_alert_cooldown scan_alert_delta expected_nodes daily_report_time ssh_base_allowed_ips dashboard_enabled dashboard_token dashboard_effective_token dashboard_host existing_config=0
     local ip_limit_enabled ip_limit_source ip_limit_max_ips ip_limit_max_events ip_limit_window_sec ip_limit_alert_cooldown ip_limit_scan_sec ip_limit_alert_threshold ip_limit_alert_top ip_limit_enforce_enabled ip_limit_drop_enabled ip_limit_penalty_sec
     local remna_api_url remna_api_token remna_api_cache_sec remna_api_insecure remna_node_alert_enabled remna_node_poll_sec remna_offline_guard_enabled remna_offline_state_max_age_sec remna_offline_log_grace_sec asn_lookup_enabled asn_cache_sec asn_timeout_sec
+    local proxy_monitor_enabled proxy_bot_token proxy_chat_id proxy_thread_id proxy_poll_sec proxy_timeout_sec proxy_fail_confirm proxy_probe_host proxy_probe_port proxy_probe_path proxy_static_list
     local safe_host safe_port safe_secret safe_bot safe_chat safe_user safe_stale safe_wl_offline_confirm safe_bl_stale safe_bl_offline_confirm safe_bl_stale_fallback safe_bl_push_interval safe_push_miss_window safe_push_miss_threshold safe_push_miss_cooldown safe_scan_alert_delta safe_expected safe_tz safe_daily safe_ssh_base_allowed_ips safe_dashboard_enabled safe_dashboard_token
     local safe_ip_limit_enabled safe_ip_limit_source safe_ip_limit_max_ips safe_ip_limit_max_events safe_ip_limit_window safe_ip_limit_cooldown safe_ip_limit_scan_sec safe_ip_limit_alert_threshold safe_ip_limit_alert_top safe_ip_limit_enforce_enabled safe_ip_limit_drop_enabled safe_ip_limit_penalty_sec
     local safe_remna_api_url safe_remna_api_token safe_remna_api_cache_sec safe_remna_api_insecure safe_remna_node_alert_enabled safe_remna_node_poll_sec safe_remna_offline_guard_enabled safe_remna_offline_state_max_age_sec safe_remna_offline_log_grace_sec safe_asn_lookup_enabled safe_asn_cache_sec safe_asn_timeout_sec
+    local safe_proxy_monitor_enabled safe_proxy_bot_token safe_proxy_chat_id safe_proxy_thread_id safe_proxy_poll_sec safe_proxy_timeout_sec safe_proxy_fail_confirm safe_proxy_probe_host safe_proxy_probe_port safe_proxy_probe_path safe_proxy_static_list
 
     if "${SUDO[@]}" test -s "$STATS_COLLECTOR_CONFIG" 2>/dev/null; then
         listen_host="$(config_get KTO_COLLECTOR_LISTEN_HOST "$STATS_COLLECTOR_CONFIG")"
@@ -14850,6 +14859,17 @@ install_stats_collector() {
         asn_lookup_enabled="$(config_get KTO_COLLECTOR_ASN_LOOKUP_ENABLED "$STATS_COLLECTOR_CONFIG")"
         asn_cache_sec="$(config_get KTO_COLLECTOR_ASN_CACHE_SEC "$STATS_COLLECTOR_CONFIG")"
         asn_timeout_sec="$(config_get KTO_COLLECTOR_ASN_TIMEOUT_SEC "$STATS_COLLECTOR_CONFIG")"
+        proxy_monitor_enabled="$(config_get KTO_COLLECTOR_PROXY_MONITOR_ENABLED "$STATS_COLLECTOR_CONFIG")"
+        proxy_bot_token="$(config_get KTO_COLLECTOR_PROXY_BOT_TOKEN "$STATS_COLLECTOR_CONFIG")"
+        proxy_chat_id="$(config_get KTO_COLLECTOR_PROXY_CHAT_ID "$STATS_COLLECTOR_CONFIG")"
+        proxy_thread_id="$(config_get KTO_COLLECTOR_PROXY_THREAD_ID "$STATS_COLLECTOR_CONFIG")"
+        proxy_poll_sec="$(config_get KTO_COLLECTOR_PROXY_POLL_SEC "$STATS_COLLECTOR_CONFIG")"
+        proxy_timeout_sec="$(config_get KTO_COLLECTOR_PROXY_TIMEOUT_SEC "$STATS_COLLECTOR_CONFIG")"
+        proxy_fail_confirm="$(config_get KTO_COLLECTOR_PROXY_FAIL_CONFIRM "$STATS_COLLECTOR_CONFIG")"
+        proxy_probe_host="$(config_get KTO_COLLECTOR_PROXY_PROBE_HOST "$STATS_COLLECTOR_CONFIG")"
+        proxy_probe_port="$(config_get KTO_COLLECTOR_PROXY_PROBE_PORT "$STATS_COLLECTOR_CONFIG")"
+        proxy_probe_path="$(config_get KTO_COLLECTOR_PROXY_PROBE_PATH "$STATS_COLLECTOR_CONFIG")"
+        proxy_static_list="$(config_get KTO_COLLECTOR_PROXY_STATIC_LIST "$STATS_COLLECTOR_CONFIG")"
         if [[ -n "$secret" && -n "$bot_token" && -n "$chat_id" ]]; then
             existing_config=1
         else
@@ -14909,6 +14929,17 @@ install_stats_collector() {
         asn_lookup_enabled="${asn_lookup_enabled:-$ASN_LOOKUP_ENABLED_DEFAULT}"
         asn_cache_sec="${asn_cache_sec:-$ASN_CACHE_SEC_DEFAULT}"
         asn_timeout_sec="${asn_timeout_sec:-$ASN_TIMEOUT_SEC_DEFAULT}"
+        proxy_monitor_enabled="${proxy_monitor_enabled:-$PROXY_MONITOR_ENABLED_DEFAULT}"
+        proxy_bot_token="${proxy_bot_token:-}"
+        proxy_chat_id="${proxy_chat_id:-}"
+        proxy_thread_id="${proxy_thread_id:-}"
+        proxy_poll_sec="${proxy_poll_sec:-$PROXY_POLL_SEC_DEFAULT}"
+        proxy_timeout_sec="${proxy_timeout_sec:-$PROXY_TIMEOUT_SEC_DEFAULT}"
+        proxy_fail_confirm="${proxy_fail_confirm:-$PROXY_FAIL_CONFIRM_DEFAULT}"
+        proxy_probe_host="${proxy_probe_host:-$PROXY_PROBE_HOST_DEFAULT}"
+        proxy_probe_port="${proxy_probe_port:-$PROXY_PROBE_PORT_DEFAULT}"
+        proxy_probe_path="${proxy_probe_path:-$PROXY_PROBE_PATH_DEFAULT}"
+        proxy_static_list="${proxy_static_list:-}"
     else
         listen_host="$(ask_text "IP прослушивания коллектора" "0.0.0.0")"
         listen_port="$(ask_int "Порт коллектора" "$STATS_COLLECTOR_PORT_DEFAULT" 1 65535)"
@@ -14955,6 +14986,17 @@ install_stats_collector() {
         asn_lookup_enabled="$ASN_LOOKUP_ENABLED_DEFAULT"
         asn_cache_sec="$ASN_CACHE_SEC_DEFAULT"
         asn_timeout_sec="$ASN_TIMEOUT_SEC_DEFAULT"
+        proxy_monitor_enabled="$PROXY_MONITOR_ENABLED_DEFAULT"
+        proxy_bot_token=""
+        proxy_chat_id=""
+        proxy_thread_id=""
+        proxy_poll_sec="$PROXY_POLL_SEC_DEFAULT"
+        proxy_timeout_sec="$PROXY_TIMEOUT_SEC_DEFAULT"
+        proxy_fail_confirm="$PROXY_FAIL_CONFIRM_DEFAULT"
+        proxy_probe_host="$PROXY_PROBE_HOST_DEFAULT"
+        proxy_probe_port="$PROXY_PROBE_PORT_DEFAULT"
+        proxy_probe_path="$PROXY_PROBE_PATH_DEFAULT"
+        proxy_static_list=""
     fi
     if [[ -n "${KTO_COLLECTOR_REMNA_API_URL:-}" ]]; then
         remna_api_url="$KTO_COLLECTOR_REMNA_API_URL"
@@ -15061,6 +15103,39 @@ install_stats_collector() {
     if [[ -n "${KTO_COLLECTOR_ASN_TIMEOUT_SEC:-}" ]]; then
         asn_timeout_sec="$KTO_COLLECTOR_ASN_TIMEOUT_SEC"
     fi
+    if [[ -n "${KTO_COLLECTOR_PROXY_MONITOR_ENABLED+x}" ]]; then
+        proxy_monitor_enabled="$KTO_COLLECTOR_PROXY_MONITOR_ENABLED"
+    fi
+    if [[ -n "${KTO_COLLECTOR_PROXY_BOT_TOKEN+x}" ]]; then
+        proxy_bot_token="$KTO_COLLECTOR_PROXY_BOT_TOKEN"
+    fi
+    if [[ -n "${KTO_COLLECTOR_PROXY_CHAT_ID+x}" ]]; then
+        proxy_chat_id="$KTO_COLLECTOR_PROXY_CHAT_ID"
+    fi
+    if [[ -n "${KTO_COLLECTOR_PROXY_THREAD_ID+x}" ]]; then
+        proxy_thread_id="$KTO_COLLECTOR_PROXY_THREAD_ID"
+    fi
+    if [[ -n "${KTO_COLLECTOR_PROXY_POLL_SEC:-}" ]]; then
+        proxy_poll_sec="$KTO_COLLECTOR_PROXY_POLL_SEC"
+    fi
+    if [[ -n "${KTO_COLLECTOR_PROXY_TIMEOUT_SEC:-}" ]]; then
+        proxy_timeout_sec="$KTO_COLLECTOR_PROXY_TIMEOUT_SEC"
+    fi
+    if [[ -n "${KTO_COLLECTOR_PROXY_FAIL_CONFIRM:-}" ]]; then
+        proxy_fail_confirm="$KTO_COLLECTOR_PROXY_FAIL_CONFIRM"
+    fi
+    if [[ -n "${KTO_COLLECTOR_PROXY_PROBE_HOST:-}" ]]; then
+        proxy_probe_host="$KTO_COLLECTOR_PROXY_PROBE_HOST"
+    fi
+    if [[ -n "${KTO_COLLECTOR_PROXY_PROBE_PORT:-}" ]]; then
+        proxy_probe_port="$KTO_COLLECTOR_PROXY_PROBE_PORT"
+    fi
+    if [[ -n "${KTO_COLLECTOR_PROXY_PROBE_PATH:-}" ]]; then
+        proxy_probe_path="$KTO_COLLECTOR_PROXY_PROBE_PATH"
+    fi
+    if [[ -n "${KTO_COLLECTOR_PROXY_STATIC_LIST+x}" ]]; then
+        proxy_static_list="$KTO_COLLECTOR_PROXY_STATIC_LIST"
+    fi
 
     # IP limit is monitoring-only in current builds. Clear legacy force settings.
     ip_limit_enforce_enabled="0"
@@ -15112,6 +15187,17 @@ install_stats_collector() {
     safe_asn_lookup_enabled="$(escape_config_value "$asn_lookup_enabled")"
     safe_asn_cache_sec="$(escape_config_value "$asn_cache_sec")"
     safe_asn_timeout_sec="$(escape_config_value "$asn_timeout_sec")"
+    safe_proxy_monitor_enabled="$(escape_config_value "$proxy_monitor_enabled")"
+    safe_proxy_bot_token="$(escape_config_value "$proxy_bot_token")"
+    safe_proxy_chat_id="$(escape_config_value "$proxy_chat_id")"
+    safe_proxy_thread_id="$(escape_config_value "$proxy_thread_id")"
+    safe_proxy_poll_sec="$(escape_config_value "$proxy_poll_sec")"
+    safe_proxy_timeout_sec="$(escape_config_value "$proxy_timeout_sec")"
+    safe_proxy_fail_confirm="$(escape_config_value "$proxy_fail_confirm")"
+    safe_proxy_probe_host="$(escape_config_value "$proxy_probe_host")"
+    safe_proxy_probe_port="$(escape_config_value "$proxy_probe_port")"
+    safe_proxy_probe_path="$(escape_config_value "$proxy_probe_path")"
+    safe_proxy_static_list="$(escape_config_value "$proxy_static_list")"
 
     if (( existing_config == 1 )); then
         stage "Обновляю коллектор статистики"
@@ -15168,6 +15254,17 @@ KTO_COLLECTOR_REMNA_OFFLINE_LOG_GRACE_SEC="$safe_remna_offline_log_grace_sec"
 KTO_COLLECTOR_ASN_LOOKUP_ENABLED="$safe_asn_lookup_enabled"
 KTO_COLLECTOR_ASN_CACHE_SEC="$safe_asn_cache_sec"
 KTO_COLLECTOR_ASN_TIMEOUT_SEC="$safe_asn_timeout_sec"
+KTO_COLLECTOR_PROXY_MONITOR_ENABLED="$safe_proxy_monitor_enabled"
+KTO_COLLECTOR_PROXY_BOT_TOKEN="$safe_proxy_bot_token"
+KTO_COLLECTOR_PROXY_CHAT_ID="$safe_proxy_chat_id"
+KTO_COLLECTOR_PROXY_THREAD_ID="$safe_proxy_thread_id"
+KTO_COLLECTOR_PROXY_POLL_SEC="$safe_proxy_poll_sec"
+KTO_COLLECTOR_PROXY_TIMEOUT_SEC="$safe_proxy_timeout_sec"
+KTO_COLLECTOR_PROXY_FAIL_CONFIRM="$safe_proxy_fail_confirm"
+KTO_COLLECTOR_PROXY_PROBE_HOST="$safe_proxy_probe_host"
+KTO_COLLECTOR_PROXY_PROBE_PORT="$safe_proxy_probe_port"
+KTO_COLLECTOR_PROXY_PROBE_PATH="$safe_proxy_probe_path"
+KTO_COLLECTOR_PROXY_STATIC_LIST="$safe_proxy_static_list"
 EOF
     write_stats_collector_script
     write_stats_collector_service
@@ -15226,6 +15323,11 @@ EOF
     else
         warn "ASN/ISP lookup: выключен"
     fi
+    if [[ "${proxy_monitor_enabled:-1}" == "1" ]]; then
+        ok "Proxy monitor: включён, poll ${proxy_poll_sec:-$PROXY_POLL_SEC_DEFAULT}s, confirm ${proxy_fail_confirm:-$PROXY_FAIL_CONFIRM_DEFAULT}, chat ${proxy_chat_id:-collector}"
+    else
+        warn "Proxy monitor: выключен"
+    fi
 }
 
 stats_collector_status() {
@@ -15234,6 +15336,7 @@ stats_collector_status() {
     need_root
     local state listen_host listen_port health_host health_log rc remna_api_url remna_api_token remna_api_insecure remna_node_alert_enabled remna_node_poll_sec remna_offline_guard_enabled remna_offline_state_max_age_sec remna_offline_log_grace_sec stale_sec wl_offline_confirm_sec bl_stale_sec bl_offline_confirm_sec bl_stale_fallback_sec bl_push_interval_sec push_miss_window_sec push_miss_threshold push_miss_alert_cooldown remna_test_id remna_test_log remna_code remna_probe dashboard_enabled dashboard_token
     local ip_limit_enabled ip_limit_source ip_limit_scan_sec ip_limit_alert_threshold ip_limit_alert_top ip_limit_max_events asn_lookup_enabled asn_cache_sec
+    local proxy_monitor_enabled proxy_bot_token proxy_chat_id proxy_poll_sec proxy_fail_confirm proxy_probe_host proxy_probe_port proxy_probe_path
     local -a remna_curl_tls=()
     state="$(service_ok "$STATS_COLLECTOR_SERVICE")"
     listen_host="$(config_get KTO_COLLECTOR_LISTEN_HOST "$STATS_COLLECTOR_CONFIG")"
@@ -15265,6 +15368,14 @@ stats_collector_status() {
     ip_limit_max_events="$(config_get KTO_COLLECTOR_IP_LIMIT_MAX_EVENTS "$STATS_COLLECTOR_CONFIG")"
     asn_lookup_enabled="$(config_get KTO_COLLECTOR_ASN_LOOKUP_ENABLED "$STATS_COLLECTOR_CONFIG")"
     asn_cache_sec="$(config_get KTO_COLLECTOR_ASN_CACHE_SEC "$STATS_COLLECTOR_CONFIG")"
+    proxy_monitor_enabled="$(config_get KTO_COLLECTOR_PROXY_MONITOR_ENABLED "$STATS_COLLECTOR_CONFIG")"
+    proxy_bot_token="$(config_get KTO_COLLECTOR_PROXY_BOT_TOKEN "$STATS_COLLECTOR_CONFIG")"
+    proxy_chat_id="$(config_get KTO_COLLECTOR_PROXY_CHAT_ID "$STATS_COLLECTOR_CONFIG")"
+    proxy_poll_sec="$(config_get KTO_COLLECTOR_PROXY_POLL_SEC "$STATS_COLLECTOR_CONFIG")"
+    proxy_fail_confirm="$(config_get KTO_COLLECTOR_PROXY_FAIL_CONFIRM "$STATS_COLLECTOR_CONFIG")"
+    proxy_probe_host="$(config_get KTO_COLLECTOR_PROXY_PROBE_HOST "$STATS_COLLECTOR_CONFIG")"
+    proxy_probe_port="$(config_get KTO_COLLECTOR_PROXY_PROBE_PORT "$STATS_COLLECTOR_CONFIG")"
+    proxy_probe_path="$(config_get KTO_COLLECTOR_PROXY_PROBE_PATH "$STATS_COLLECTOR_CONFIG")"
     listen_host="${listen_host:-0.0.0.0}"
     listen_port="${listen_port:-$STATS_COLLECTOR_PORT_DEFAULT}"
     if [[ "$listen_host" == "0.0.0.0" || "$listen_host" == "::" ]]; then
@@ -15291,6 +15402,7 @@ stats_collector_status() {
     print_row "ip mode" "alerts only / no restrictions" 1
     print_row "ip max events" "${ip_limit_max_events:-$IP_LIMIT_MAX_EVENTS_DEFAULT}"
     print_row "asn lookup" "${asn_lookup_enabled:-1} / cache ${asn_cache_sec:-$ASN_CACHE_SEC_DEFAULT}s" "$([[ "${asn_lookup_enabled:-1}" == "1" ]] && echo 1 || echo 0)"
+    print_row "proxy monitor" "${proxy_monitor_enabled:-$PROXY_MONITOR_ENABLED_DEFAULT} / poll ${proxy_poll_sec:-$PROXY_POLL_SEC_DEFAULT}s / confirm ${proxy_fail_confirm:-$PROXY_FAIL_CONFIRM_DEFAULT} / chat ${proxy_chat_id:-collector} / $([[ -n "$proxy_bot_token" ]] && echo dedicated-bot || echo collector-bot)" "$([[ "${proxy_monitor_enabled:-$PROXY_MONITOR_ENABLED_DEFAULT}" == "1" ]] && echo 1 || echo 0)"
     print_row "ip db" "${STATS_COLLECTOR_STATE_DIR}/ip_limit.sqlite" "$("${SUDO[@]}" test -s "${STATS_COLLECTOR_STATE_DIR}/ip_limit.sqlite" 2>/dev/null && echo 1 || echo 0)"
     if "${SUDO[@]}" test -s "${STATS_COLLECTOR_STATE_DIR}/sni_allow.json" 2>/dev/null; then
         print_row "sni allow" "${STATS_COLLECTOR_STATE_DIR}/sni_allow.json" 1
@@ -15487,6 +15599,140 @@ stats_collector_alerts_menu() {
         echo
         echo -ne "${PURPLE}>${NC} Нажмите Enter, чтобы продолжить..."
         read -r _
+    done
+}
+
+stats_collector_proxy_run_cli() {
+    local flag="$1"
+    header
+    require_panel_mode
+    need_root
+    if ! "${SUDO[@]}" test -s "$STATS_COLLECTOR_CONFIG" 2>/dev/null; then
+        fail "Коллектор ещё не настроен. Сначала установи его через пункт «Коллектор статистики»."
+        return 1
+    fi
+    write_stats_collector_script
+    "${SUDO[@]}" env KTO_STATS_COLLECTOR_CONFIG="$STATS_COLLECTOR_CONFIG" \
+        "$STATS_COLLECTOR_SCRIPT" "$flag"
+}
+
+stats_collector_proxy_configure() {
+    header
+    require_panel_mode
+    need_root
+    if ! "${SUDO[@]}" test -s "$STATS_COLLECTOR_CONFIG" 2>/dev/null; then
+        fail "Коллектор ещё не настроен. Сначала установи его через пункт «Коллектор статистики»."
+        return 1
+    fi
+    local cur_bot cur_chat cur_thread cur_poll cur_confirm new_bot new_chat new_thread new_poll new_confirm
+    cur_bot="$(config_get KTO_COLLECTOR_PROXY_BOT_TOKEN "$STATS_COLLECTOR_CONFIG")"
+    cur_chat="$(config_get KTO_COLLECTOR_PROXY_CHAT_ID "$STATS_COLLECTOR_CONFIG")"
+    cur_thread="$(config_get KTO_COLLECTOR_PROXY_THREAD_ID "$STATS_COLLECTOR_CONFIG")"
+    cur_poll="$(config_get KTO_COLLECTOR_PROXY_POLL_SEC "$STATS_COLLECTOR_CONFIG")"
+    cur_confirm="$(config_get KTO_COLLECTOR_PROXY_FAIL_CONFIRM "$STATS_COLLECTOR_CONFIG")"
+    cur_poll="${cur_poll:-$PROXY_POLL_SEC_DEFAULT}"
+    cur_confirm="${cur_confirm:-$PROXY_FAIL_CONFIRM_DEFAULT}"
+
+    echo -e "${BOLD}${PURPLE}[ НАСТРОЙКА АЛЕРТОВ ПРОКСИ ]${NC}"
+    echo -e "${DIM}Оставь пустым, чтобы сохранить текущее значение (или '-' чтобы сбросить на бота/чат коллектора).${NC}"
+    echo
+    printf 'Telegram Bot Token для прокси [%s]: ' "$([[ -n "$cur_bot" ]] && echo 'задан, Enter оставить' || echo 'бот коллектора')"
+    read -r -s new_bot
+    new_bot="${new_bot%$'\r'}"
+    printf '\n'
+    if [[ "$new_bot" == "-" ]]; then
+        new_bot=""
+    elif [[ -z "$new_bot" ]]; then
+        new_bot="$cur_bot"
+    fi
+
+    printf 'Telegram Chat ID для прокси [%s]: ' "${cur_chat:-чат коллектора}"
+    read -r new_chat
+    new_chat="${new_chat%$'\r'}"
+    if [[ "$new_chat" == "-" ]]; then
+        new_chat=""
+    elif [[ -z "$new_chat" ]]; then
+        new_chat="$cur_chat"
+    fi
+
+    printf 'Telegram Topic/Thread ID (опционально) [%s]: ' "${cur_thread:-нет}"
+    read -r new_thread
+    new_thread="${new_thread%$'\r'}"
+    if [[ "$new_thread" == "-" ]]; then
+        new_thread=""
+    elif [[ -z "$new_thread" ]]; then
+        new_thread="$cur_thread"
+    fi
+
+    new_poll="$(ask_int "Интервал проверки прокси (сек)" "$cur_poll" 15 3600)"
+    new_confirm="$(ask_int "Подряд неудачных проверок до алерта" "$cur_confirm" 1 10)"
+
+    KTO_COLLECTOR_PROXY_MONITOR_ENABLED="1" \
+    KTO_COLLECTOR_PROXY_BOT_TOKEN="$new_bot" \
+    KTO_COLLECTOR_PROXY_CHAT_ID="$new_chat" \
+    KTO_COLLECTOR_PROXY_THREAD_ID="$new_thread" \
+    KTO_COLLECTOR_PROXY_POLL_SEC="$new_poll" \
+    KTO_COLLECTOR_PROXY_FAIL_CONFIRM="$new_confirm" \
+        install_stats_collector
+}
+
+stats_collector_proxy_menu() {
+    require_panel_mode
+    need_root
+    if ! "${SUDO[@]}" test -s "$STATS_COLLECTOR_CONFIG" 2>/dev/null; then
+        header
+        fail "Коллектор ещё не настроен. Сначала установи его через пункт «Коллектор статистики»."
+        menu_pause
+        return 1
+    fi
+
+    local cursor=0 enabled chat_id bot_token poll_sec confirm_cnt toggle_label next_enabled
+    while true; do
+        enabled="$(config_get KTO_COLLECTOR_PROXY_MONITOR_ENABLED "$STATS_COLLECTOR_CONFIG")"
+        enabled="${enabled:-$PROXY_MONITOR_ENABLED_DEFAULT}"
+        chat_id="$(config_get KTO_COLLECTOR_PROXY_CHAT_ID "$STATS_COLLECTOR_CONFIG")"
+        bot_token="$(config_get KTO_COLLECTOR_PROXY_BOT_TOKEN "$STATS_COLLECTOR_CONFIG")"
+        poll_sec="$(config_get KTO_COLLECTOR_PROXY_POLL_SEC "$STATS_COLLECTOR_CONFIG")"
+        confirm_cnt="$(config_get KTO_COLLECTOR_PROXY_FAIL_CONFIRM "$STATS_COLLECTOR_CONFIG")"
+        if [[ "$enabled" == "1" ]]; then
+            toggle_label="Выключить мониторинг прокси"
+            next_enabled="0"
+        else
+            toggle_label="Включить мониторинг прокси"
+            next_enabled="1"
+        fi
+        MENU_LABELS=(
+            "Настроить Telegram-бота, чат и интервал"
+            "Проверить статус прокси сейчас"
+            "Отправить тест-отчёт в Telegram"
+            "$toggle_label"
+        )
+        MENU_ACTIONS=(
+            "proxy-config"
+            "proxy-status"
+            "proxy-test"
+            "proxy-toggle"
+        )
+        menu_select "МОНИТОРИНГ ПРОКСИ (${enabled}, poll ${poll_sec:-$PROXY_POLL_SEC_DEFAULT}s, confirm ${confirm_cnt:-$PROXY_FAIL_CONFIRM_DEFAULT}, chat ${chat_id:-collector}, $([[ -n "$bot_token" ]] && echo 'отдельный бот' || echo 'бот коллектора'))" "Назад" "" "$cursor"
+        cursor="$MENU_SELECTED_INDEX"
+
+        case "$MENU_SELECTED_ACTION" in
+            proxy-config) stats_collector_proxy_configure || true; menu_pause ;;
+            proxy-status) stats_collector_proxy_run_cli --proxy-status || true; menu_pause ;;
+            proxy-test) stats_collector_proxy_run_cli --proxy-test || true; menu_pause ;;
+            proxy-toggle)
+                KTO_COLLECTOR_PROXY_MONITOR_ENABLED="$next_enabled" install_stats_collector || true
+                menu_pause
+                ;;
+            __back__|__eof__) return 0 ;;
+            *)
+                fail "Неверный выбор"
+                if ! menu_is_interactive; then
+                    return 1
+                fi
+                sleep 1
+                ;;
+        esac
     done
 }
 
@@ -16464,12 +16710,14 @@ panel_collector_menu() {
             "Коллектор статистики"
             "Статус коллектора"
             "Не получать push-уведомления"
+            "Мониторинг прокси (Telegram)"
             "Очистить список статистики"
         )
         MENU_ACTIONS=(
             "stats-collector"
             "stats-collector-status"
             "stats-collector-alerts"
+            "stats-collector-proxy"
             "stats-push-delete"
         )
         menu_select "КОЛЛЕКТОР СТАТИСТИКИ" "Назад" "" "$cursor"
@@ -16479,6 +16727,7 @@ panel_collector_menu() {
             stats-collector) install_stats_collector || true; menu_pause ;;
             stats-collector-status) stats_collector_status || true; menu_pause ;;
             stats-collector-alerts) stats_collector_alerts_menu || true ;;
+            stats-collector-proxy) stats_collector_proxy_menu || true ;;
             stats-push-delete) stats_push_delete_all || true; menu_pause ;;
             __back__|__eof__) return 0 ;;
             *)
@@ -16620,6 +16869,9 @@ main() {
         collector|collector-install|collector-update|stats-collector|stats-collector-update) install_stats_collector ;;
         collector-status|stats-collector-status) stats_collector_status ;;
         collector-alerts|stats-collector-alerts|push-alerts) stats_collector_alerts_menu ;;
+        collector-proxy|proxy-alerts|proxy-monitor) stats_collector_proxy_menu ;;
+        proxy-status|collector-proxy-status) stats_collector_proxy_run_cli --proxy-status ;;
+        proxy-test|collector-proxy-test) stats_collector_proxy_run_cli --proxy-test ;;
         push-menu|stats-push-menu) stats_push_menu ;;
         stats-push|stats-push-install|stats-push-update) install_stats_push_client ;;
         stats-push-send) send_stats_push_once ;;
