@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 
-DPI_PREFLIGHT_BUILD = "v359"
+DPI_PREFLIGHT_BUILD = "v360"
 SCHEMA_VERSION = 1
 
 

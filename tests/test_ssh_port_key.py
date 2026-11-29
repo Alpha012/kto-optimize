@@ -313,8 +313,8 @@ class TransactionSshPortKeyTests(unittest.TestCase):
 
 class KtoIntegrationSshPortKeyTests(unittest.TestCase):
     def test_menu_cli_wrapper_and_build_sync(self):
-        self.assertIn('SCRIPT_BUILD="v359"', KTO)
-        self.assertEqual(spk.SSH_PORT_KEY_BUILD, "v359")
+        self.assertIn('SCRIPT_BUILD="v360"', KTO)
+        self.assertEqual(spk.SSH_PORT_KEY_BUILD, "v360")
         main_body = function_body(KTO, "main")
         self.assertLess(
             main_body.index("ssh-port-key|ssh-key-port|ssh-port|ssh-key|ssh-harden)"),

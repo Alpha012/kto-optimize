@@ -7,7 +7,7 @@ IFS=$'\n\t'
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 KTO_RAW_BASE="${KTO_RAW_BASE:-https://raw.githubusercontent.com/Alpha012/kto-optimize/main}"
 SCRIPT_VERSION="1.4.8.8"
-SCRIPT_BUILD="v359"
+SCRIPT_BUILD="v360"
 NODE_PORT="${KTO_NODE_PORT:-1488}"
 PANEL_IP="${KTO_PANEL_IP:-64.188.91.72}"
 WARP_INSTALL_URL="${KTO_WARP_INSTALL_URL:-https://raw.githubusercontent.com/tagashi666/vps-warp/main/warp_install.sh}"
@@ -38,6 +38,7 @@ MOBILE443_CONFIG="${MOBILE443_DIR}/config.conf"
 MOBILE443_MANAGER="/usr/local/sbin/kto-mobile443"
 ADDITIONAL_IP_MANAGER="/usr/local/sbin/kto-additional-ips"
 REMNA_EGRESS_MANAGER="/usr/local/sbin/kto-remnawave-egress"
+BYPASS_NODE_MANAGER="/usr/local/sbin/kto-bypass-node"
 NGINX_MANAGER="/usr/local/sbin/kto-nginx"
 TORRENT_GUARD_PREFIX="/opt/kto-torrent-guard"
 TORRENT_GUARD_CONFIG="/etc/kto-torrent-guard.json"
@@ -5993,7 +5994,7 @@ ensure_haproxy_firewall_guard() {
     [[ -n "$listener_ports" ]] || return 0
 
     if "${SUDO[@]}" test -x "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null &&
-        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v359"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
+        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v360"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
         manager_current=1
     fi
     if "${SUDO[@]}" test -s "$HAPROXY_FIREWALL_UNIT" 2>/dev/null &&
@@ -6006,7 +6007,7 @@ ensure_haproxy_firewall_guard() {
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-KTO_HAPROXY_FIREWALL_BUILD="v359"
+KTO_HAPROXY_FIREWALL_BUILD="v360"
 CONFIG="${KTO_HAPROXY_CONFIG:-/etc/haproxy/haproxy.cfg}"
 
 command -v ufw >/dev/null 2>&1 || exit 0
@@ -9592,6 +9593,121 @@ configure_remnawave_egress() {
         KTO_REMNA_API_INSECURE="${KTO_REMNA_API_INSECURE:-0}" \
         KTO_NODE_PROFILE="$NODE_PROFILE" \
         "$REMNA_EGRESS_MANAGER" "${1:-menu}"
+}
+
+install_bypass_node_manager() {
+    install_asset_file scripts/kto-bypass-node.sh "$BYPASS_NODE_MANAGER" 0755
+}
+
+ensure_bypass_node_manager() {
+    if "${SUDO[@]}" test -x "$BYPASS_NODE_MANAGER" 2>/dev/null &&
+        "${SUDO[@]}" grep -Fqx "BYPASS_NODE_BUILD=\"${SCRIPT_BUILD}\"" "$BYPASS_NODE_MANAGER" 2>/dev/null; then
+        return 0
+    fi
+    install_bypass_node_manager
+}
+
+list_bypass_node_projects() {
+    local marker proj
+    for marker in /opt/*/.kto-quota-node; do
+        [[ -f "$marker" ]] || continue
+        proj="$(basename "$(dirname "$marker")")"
+        printf '%s\n' "$proj"
+    done
+}
+
+select_bypass_node_project() {
+    local -a found=()
+    local line proj
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && found+=("$line")
+    done < <(list_bypass_node_projects)
+    if (( ${#found[@]} == 1 )); then
+        printf '%s\n' "${found[0]}"
+        return 0
+    fi
+    if (( ${#found[@]} > 1 )); then
+        echo -e "${DIM}Найдены проекты: ${found[*]}${NC}" >&2
+    fi
+    proj="$(ask_text "Имя проекта bypass-ноды" "${found[0]:-remnanode-bypass}")"
+    printf '%s\n' "$proj"
+}
+
+bypass_node_menu() {
+    require_node_mode
+    need_root
+    local cursor=0 proj=""
+
+    while true; do
+        MENU_LABELS=(
+            "Установить ноду для обходов"
+            "Статус ноды обходов"
+            "Логи ноды обходов"
+            "Запустить ноду обходов"
+            "Остановить ноду обходов"
+            "Перезапустить ноду обходов"
+            "Удалить ноду обходов"
+        )
+        MENU_ACTIONS=(
+            "install"
+            "status"
+            "logs"
+            "start"
+            "stop"
+            "restart"
+            "remove"
+        )
+        menu_select "НОДА ДЛЯ ОБХОДОВ (REMNAWAVE)" "Назад" "" "$cursor"
+        cursor="$MENU_SELECTED_INDEX"
+
+        case "$MENU_SELECTED_ACTION" in
+            install)
+                header
+                ensure_bypass_node_manager
+                "${SUDO[@]}" "$BYPASS_NODE_MANAGER" install || true
+                menu_pause
+                ;;
+            status|logs|start|stop|restart|remove)
+                header
+                ensure_bypass_node_manager
+                proj="$(select_bypass_node_project)" || { menu_pause; continue; }
+                "${SUDO[@]}" "$BYPASS_NODE_MANAGER" "$MENU_SELECTED_ACTION" --project "$proj" || true
+                menu_pause
+                ;;
+            __back__|__eof__) return 0 ;;
+            *)
+                fail "Неверный выбор"
+                if ! menu_is_interactive; then
+                    return 1
+                fi
+                sleep 1
+                ;;
+        esac
+    done
+}
+
+manage_bypass_node() {
+    if (( $# == 0 )); then
+        bypass_node_menu
+        return
+    fi
+    case "${1:-}" in
+        help|--help|-h)
+            need_root
+            ensure_bypass_node_manager
+            "${SUDO[@]}" "$BYPASS_NODE_MANAGER" "$1"
+            return
+            ;;
+        menu)
+            bypass_node_menu
+            return
+            ;;
+    esac
+    header
+    require_node_mode
+    need_root
+    ensure_bypass_node_manager
+    "${SUDO[@]}" "$BYPASS_NODE_MANAGER" "$@"
 }
 
 download_ip_test_script() {
@@ -16541,6 +16657,8 @@ node_stack_menu() {
             labels+=("Исходящий IP Remnawave")
             actions+=("remnawave-egress")
         fi
+        labels+=("Нода для обходов (Remnawave)")
+        actions+=("bypass-node")
 
         MENU_LABELS=("${labels[@]}")
         MENU_ACTIONS=("${actions[@]}")
@@ -16554,6 +16672,7 @@ node_stack_menu() {
             ssl) issue_ssl_certificate || true; menu_pause ;;
             warp) install_warp_native || true; menu_pause ;;
             remnawave-egress) configure_remnawave_egress || menu_pause ;;
+            bypass-node) bypass_node_menu || true ;;
             __back__|__eof__) return 0 ;;
             *)
                 fail "Неверный выбор"
@@ -16843,6 +16962,7 @@ main() {
         additional-ips|extra-ips|multi-ip|multiwan) setup_additional_ips ;;
         additional-ips-optimize|extra-ips-optimize|multi-ip-optimize|multiwan-optimize|network-repair) optimize_additional_ip_networks ;;
         remnawave-egress|remna-egress|reality-egress|xray-egress) shift; configure_remnawave_egress "${1:-menu}" ;;
+        bypass-node|remnanode-bypass|quota-node) shift; manage_bypass_node "$@" ;;
         speedtest) install_speedtest "${2:-}" "${3:-}" ;;
         speedtest-ru|speedtestru|bench-ru|benchru) speedtest_ru "${2:-}" ;;
         ipcheck-place) ipcheck_place "${2:-}" ;;
