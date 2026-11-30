@@ -27,8 +27,8 @@ def run_bash(command: str, timeout: int = 20):
 
 class BypassNodeTests(unittest.TestCase):
     def test_bypass_node_defaults_and_embedded_patch_intact(self):
-        self.assertIn('BYPASS_NODE_BUILD="v362"', BYPASS)
-        self.assertIn('SCRIPT_BUILD="v362"', KTO)
+        self.assertIn('BYPASS_NODE_BUILD="v363"', BYPASS)
+        self.assertIn('SCRIPT_BUILD="v363"', KTO)
         self.assertIn("node_port=1337", BYPASS)
         self.assertIn("по умолчанию 1337", BYPASS)
         self.assertNotIn("node_port=1489", BYPASS)

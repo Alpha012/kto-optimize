@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 
-BYPASS_NODE_BUILD="v362"
+BYPASS_NODE_BUILD="v363"
 
 usage() {
     cat <<'EOF'

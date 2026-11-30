@@ -27,7 +27,7 @@ import uuid
 from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-COLLECTOR_BUILD = "v362"
+COLLECTOR_BUILD = "v363"
 CONFIG = os.environ.get("KTO_STATS_COLLECTOR_CONFIG", "/etc/kto-stats-collector.conf")
 
 
@@ -402,7 +402,7 @@ REMNA_NODE_STATE = {"nodes": {}}
 PROXY_STATE = {"proxies": {}, "last_poll_at": 0, "falls": {}}
 UPDATE_STATE = {"current": {}, "results": {}, "local": {}, "retry_tokens": {}, "pending": {}}
 IP_NOTE_STATE = {"notes": {}, "pending": {}}
-PAYMENTS_STATE = {"items": {}, "pending": {}}
+PAYMENTS_STATE = {"items": {}, "pending": {}, "fx": {}}
 REMOTE_CONTROL_STATE = {"paused": False, "paused_at": 0, "paused_by": ""}
 IP_LIMIT_DB = None
 NETWORK_RATE_DB = None
@@ -417,6 +417,8 @@ IP_NOTE_MAX_LENGTH = 160
 IP_NOTE_PENDING_TTL = 600
 PAYMENTS_PENDING_TTL = 900
 PAYMENTS_MAX_ITEMS = 200
+PAYMENTS_FX_CACHE_SEC = 6 * 3600
+PAYMENTS_FX_REFRESH_MIN_SEC = 600
 HAPROXY_SESSION_TTL = 1800
 HAPROXY_MAX_ROUTES = 128
 HAPROXY_MAX_TARGETS = 64
@@ -15101,6 +15103,10 @@ def remote_mutation_blocked_message(command):
 
 
 PAYMENT_CURRENCY_PATTERNS = (
+    (r"(?:hk\$|\bhkd\b)", "HK$"),
+    (r"(?:c\$|\bcad\b)", "C$"),
+    (r"(?:s\$|\bsgd\b)", "S$"),
+    (r"(?:\bbyn\b|бел\.?\s*руб\w*)", "BYN"),
     (r"(?:€|\beur\b|евро)", "€"),
     (r"(?:\$|\busdt\b|\busdc\b|\busd\b|долл\w*|бакс\w*)", "$"),
     (r"(?:₽|\brub\b|руб\w*|(?<=\d)\s*р(?:\.|$|\s))", "₽"),
@@ -15112,9 +15118,34 @@ PAYMENT_CURRENCY_PATTERNS = (
     (r"(?:₸|\bkzt\b|тенге)", "₸"),
     (r"(?:₺|\btry\b|лир\w*)", "₺"),
     (r"(?:\bchf\b|франк\w*)", "CHF"),
-    (r"(?:\bbyn\b|бел\.?\s*руб\w*)", "BYN"),
+    (r"(?:₩|\bkrw\b|вон\w*)", "₩"),
+    (r"(?:¥|\bjpy\b|йен\w*|иен\w*)", "¥"),
 )
-PAYMENT_CURRENCY_ORDER = ("€", "$", "₽", "₪", "£", "₴", "zł", "CZK", "CHF", "₸", "₺", "BYN")
+PAYMENT_CURRENCY_ORDER = ("€", "$", "₽", "₪", "£", "₴", "zł", "CZK", "CHF", "₸", "₺", "BYN", "HK$", "C$", "S$", "₩", "¥")
+PAYMENT_SYMBOL_TO_ISO = {
+    "€": "EUR",
+    "$": "USD",
+    "₽": "RUB",
+    "₪": "ILS",
+    "£": "GBP",
+    "₴": "UAH",
+    "zł": "PLN",
+    "CZK": "CZK",
+    "CHF": "CHF",
+    "₸": "KZT",
+    "₺": "TRY",
+    "BYN": "BYN",
+    "HK$": "HKD",
+    "C$": "CAD",
+    "S$": "SGD",
+    "₩": "KRW",
+    "¥": "JPY",
+}
+PAYMENT_FX_URLS = (
+    ("open.er-api", "https://open.er-api.com/v6/latest/USD"),
+    ("jsdelivr-fx", "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json"),
+    ("cbr-xml-daily", "https://www.cbr-xml-daily.ru/daily_json.js"),
+)
 
 
 def payment_today_date(today=None):
@@ -15232,16 +15263,6 @@ def add_months_to_iso_date(iso_date, months=1):
     return dt.isoformat(), dt.strftime("%d.%m.%Y")
 
 
-def format_payment_number(value):
-    try:
-        num = float(value)
-    except Exception:
-        return "0"
-    if abs(num - round(num)) < 1e-9:
-        return str(int(round(num)))
-    return f"{num:.2f}"
-
-
 def parse_payment_amount(raw):
     display = clean_display_text(raw or "").strip()[:64]
     if not display:
@@ -15262,15 +15283,6 @@ def parse_payment_amount(raw):
         except Exception:
             amount_value = None
     return display, amount_value, currency
-
-
-def format_currency_total(amount_value, currency):
-    num_text = format_payment_number(amount_value)
-    if currency in ("€", "$", "£", "₪"):
-        return f"{currency}{num_text}"
-    if currency:
-        return f"{num_text} {currency}"
-    return num_text
 
 
 def clean_payment_item(item_id, item):
@@ -15337,6 +15349,133 @@ def clean_payment_item(item_id, item):
     }
 
 
+def clean_payment_fx_state(raw):
+    if not isinstance(raw, dict):
+        return {}
+    raw_rates = raw.get("rates")
+    if not isinstance(raw_rates, dict):
+        return {}
+    clean_rates = {}
+    for code, val in raw_rates.items():
+        iso = str(code or "").strip().upper()
+        if not re.fullmatch(r"[A-Z]{3}", iso):
+            continue
+        try:
+            num = float(val)
+        except Exception:
+            continue
+        if math.isfinite(num) and num > 0:
+            clean_rates[iso] = num
+    if "USD" not in clean_rates:
+        clean_rates["USD"] = 1.0
+    if "RUB" not in clean_rates:
+        return {}
+    try:
+        updated_at = max(0, int(raw.get("updated_at") or 0))
+    except Exception:
+        updated_at = 0
+    return {
+        "updated_at": updated_at,
+        "source": clean_display_text(raw.get("source") or "")[:40],
+        "rates": clean_rates,
+    }
+
+
+def parse_payment_fx_payload(source, payload):
+    if not isinstance(payload, dict):
+        return {}
+    rates = {}
+    if source == "open.er-api":
+        raw_rates = payload.get("rates") if isinstance(payload.get("rates"), dict) else {}
+        for code, val in raw_rates.items():
+            iso = str(code or "").strip().upper()
+            if re.fullmatch(r"[A-Z]{3}", iso):
+                try:
+                    num = float(val)
+                except Exception:
+                    continue
+                if math.isfinite(num) and num > 0:
+                    rates[iso] = num
+    elif source == "jsdelivr-fx":
+        raw_rates = payload.get("usd") if isinstance(payload.get("usd"), dict) else {}
+        for code, val in raw_rates.items():
+            iso = str(code or "").strip().upper()
+            if re.fullmatch(r"[A-Z]{3}", iso):
+                try:
+                    num = float(val)
+                except Exception:
+                    continue
+                if math.isfinite(num) and num > 0:
+                    rates[iso] = num
+    elif source == "cbr-xml-daily":
+        valute = payload.get("Valute") if isinstance(payload.get("Valute"), dict) else {}
+        usd_entry = valute.get("USD") if isinstance(valute.get("USD"), dict) else {}
+        try:
+            usd_rub = float(usd_entry.get("Value") or 0) / max(float(usd_entry.get("Nominal") or 1), 1.0)
+        except Exception:
+            usd_rub = 0.0
+        if not (math.isfinite(usd_rub) and usd_rub > 0):
+            return {}
+        rates["USD"] = 1.0
+        rates["RUB"] = usd_rub
+        for code, entry in valute.items():
+            iso = str(code or "").strip().upper()
+            if not re.fullmatch(r"[A-Z]{3}", iso) or not isinstance(entry, dict):
+                continue
+            try:
+                per_rub = float(entry.get("Value") or 0) / max(float(entry.get("Nominal") or 1), 1.0)
+            except Exception:
+                continue
+            if math.isfinite(per_rub) and per_rub > 0:
+                rates[iso] = usd_rub / per_rub
+    if not rates or "RUB" not in rates:
+        return {}
+    rates["USD"] = 1.0
+    needed = set(PAYMENT_SYMBOL_TO_ISO.values()) | {"USD", "RUB", "EUR"}
+    filtered = {k: v for k, v in rates.items() if k in needed}
+    if "RUB" not in filtered:
+        return {}
+    filtered["USD"] = 1.0
+    return filtered
+
+
+def fetch_payment_fx_rates(timeout=5):
+    for source, url in PAYMENT_FX_URLS:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": f"kto-stats-collector/{COLLECTOR_BUILD}"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            rates = parse_payment_fx_payload(source, payload)
+            if rates and "RUB" in rates:
+                return {
+                    "updated_at": now_ts(),
+                    "source": source,
+                    "rates": rates,
+                }
+        except Exception as exc:
+            log(f"payments fx fetch failed source={source}: {exc}")
+    return {}
+
+
+def get_payment_fx_rates(force_refresh=False):
+    current_ts = now_ts()
+    with LOCK:
+        cached = clean_payment_fx_state(PAYMENTS_STATE.get("fx"))
+    if cached:
+        age = current_ts - int(cached.get("updated_at") or 0)
+        if not force_refresh and age <= PAYMENTS_FX_CACHE_SEC:
+            return cached
+        if force_refresh and age <= PAYMENTS_FX_REFRESH_MIN_SEC:
+            return cached
+    fresh = fetch_payment_fx_rates()
+    if fresh:
+        with LOCK:
+            PAYMENTS_STATE["fx"] = fresh
+            save_payments_state()
+        return fresh
+    return cached
+
+
 def load_payments_state():
     global PAYMENTS_STATE
     os.makedirs(STATE_DIR, exist_ok=True)
@@ -15347,6 +15486,7 @@ def load_payments_state():
         loaded = {}
     raw_items = loaded.get("items") if isinstance(loaded, dict) else {}
     raw_pending = loaded.get("pending") if isinstance(loaded, dict) else {}
+    raw_fx = loaded.get("fx") if isinstance(loaded, dict) else {}
     clean_items = {}
     if isinstance(raw_items, dict):
         for key, item in raw_items.items():
@@ -15364,7 +15504,11 @@ def load_payments_state():
             created_at = int(item.get("created_at") or 0)
             if current - created_at <= PAYMENTS_PENDING_TTL:
                 clean_pending[str(key)[:160]] = item
-    PAYMENTS_STATE = {"items": clean_items, "pending": clean_pending}
+    PAYMENTS_STATE = {
+        "items": clean_items,
+        "pending": clean_pending,
+        "fx": clean_payment_fx_state(raw_fx),
+    }
 
 
 def save_payments_state():
@@ -15481,7 +15625,30 @@ def format_payment_expiry_cell(item, today=None):
     return f"{display} ({days}д)"
 
 
-def payments_totals_text(items):
+def format_grouped_number(value, decimals=2, round_large=False):
+    try:
+        num = float(value)
+    except Exception:
+        return "0"
+    if round_large and abs(num) >= 100:
+        return f"{int(round(num)):,}".replace(",", " ")
+    if abs(num - round(num)) < 1e-9:
+        return f"{int(round(num)):,}".replace(",", " ")
+    formatted = f"{num:,.{decimals}f}".replace(",", " ")
+    return formatted
+
+
+def format_currency_total(amount_value, currency):
+    round_large = currency in ("₽", "₸", "₩", "¥")
+    num_text = format_grouped_number(amount_value, decimals=2, round_large=round_large)
+    if currency in ("€", "$", "£", "₪"):
+        return f"{currency}{num_text}"
+    if currency:
+        return f"{num_text} {currency}"
+    return num_text
+
+
+def payments_totals_summary(items, fx_state=None):
     sums = {}
     for item in items:
         val = item.get("amount_value")
@@ -15489,20 +15656,82 @@ def payments_totals_text(items):
             continue
         cur = str(item.get("currency") or "").strip()
         sums[cur] = round(sums.get(cur, 0.0) + float(val), 2)
+
+    ordered_raw = []
+    present_symbols = []
+    remaining = dict(sums)
+    for cur in PAYMENT_CURRENCY_ORDER:
+        if cur in remaining:
+            present_symbols.append(cur)
+            ordered_raw.append(format_currency_total(remaining.pop(cur), cur))
+    for cur in sorted(remaining.keys()):
+        if cur:
+            present_symbols.append(cur)
+            ordered_raw.append(format_currency_total(remaining[cur], cur))
+    if "" in remaining:
+        ordered_raw.append(format_currency_total(remaining[""], ""))
+    raw_breakdown = " + ".join(ordered_raw)
+
+    fx_clean = clean_payment_fx_state(fx_state) if isinstance(fx_state, dict) else {}
+    rates = fx_clean.get("rates") or {}
+    rub_per_usd = float(rates.get("RUB") or 0.0)
+
+    total_usd = 0.0
+    converted_any = False
+    unconverted = []
+    if rub_per_usd > 0:
+        for cur, amount in sums.items():
+            iso = PAYMENT_SYMBOL_TO_ISO.get(cur, cur.upper() if re.fullmatch(r"[A-Za-z]{3}", cur) else "")
+            rate = float(rates.get(iso) or 0.0) if iso else 0.0
+            if rate > 0:
+                total_usd += float(amount) / rate
+                converted_any = True
+            else:
+                unconverted.append(format_currency_total(amount, cur))
+
     parts = [f"Всего: {len(items)}"]
-    if sums:
-        ordered = []
-        for cur in PAYMENT_CURRENCY_ORDER:
-            if cur in sums:
-                ordered.append(format_currency_total(sums.pop(cur), cur))
-        for cur in sorted(sums.keys()):
-            if cur:
-                ordered.append(format_currency_total(sums[cur], cur))
-        if "" in sums:
-            ordered.append(format_currency_total(sums[""], ""))
-        if ordered:
-            parts.append("Итого: " + " + ".join(ordered))
-    return " | ".join(parts)
+    meta_lines = []
+    if converted_any and rub_per_usd > 0:
+        total_rub = total_usd * rub_per_usd
+        usd_text = format_currency_total(round(total_usd, 2), "$")
+        rub_text = format_currency_total(round(total_rub, 2), "₽")
+        total_str = f"≈ {usd_text} / {rub_text}"
+        if unconverted:
+            total_str += " + " + " + ".join(unconverted)
+        parts.append("Итого: " + total_str)
+        if raw_breakdown and (len(sums) > 1 or any(c not in ("$", "₽") for c in sums)):
+            meta_lines.append(f"По валютам: {raw_breakdown}")
+        rate_chunks = [f"1$ = {rub_per_usd:.2f} ₽"]
+        for sym in present_symbols:
+            if sym in ("$", "₽"):
+                continue
+            iso = PAYMENT_SYMBOL_TO_ISO.get(sym, "")
+            r = float(rates.get(iso) or 0.0) if iso else 0.0
+            if r > 0:
+                sym_in_rub = rub_per_usd / r
+                if sym == "€":
+                    rate_chunks.append(f"1€ = {sym_in_rub:.2f} ₽ ({1.0 / r:.2f}$)")
+                else:
+                    rate_chunks.append(f"1{sym} = {sym_in_rub:.2f} ₽")
+        stale_mark = ""
+        updated_at = int(fx_clean.get("updated_at") or 0)
+        if updated_at > 0 and now_ts() - updated_at > PAYMENTS_FX_CACHE_SEC * 2:
+            stale_mark = " (кэш)"
+        meta_lines.append("Курс" + stale_mark + ": " + " | ".join(rate_chunks))
+    elif raw_breakdown:
+        parts.append("Итого: " + raw_breakdown)
+
+    return {
+        "footer": " | ".join(parts),
+        "raw_breakdown": raw_breakdown,
+        "meta_lines": meta_lines,
+        "total_usd": round(total_usd, 2) if converted_any else None,
+        "total_rub": round(total_usd * rub_per_usd, 2) if converted_any else None,
+    }
+
+
+def payments_totals_text(items, fx_state=None):
+    return payments_totals_summary(items, fx_state=fx_state)["footer"]
 
 
 def payments_urgent_lines(items, today=None):
@@ -15523,13 +15752,16 @@ def payments_urgent_lines(items, today=None):
     return urgent
 
 
-def aggregate_payments_rich_message(items=None, today=None):
+def aggregate_payments_rich_message(items=None, today=None, fx_state=None):
     items = sorted_payment_items(items)
     if not items:
         return (
             "<h3>Оплаты серверов</h3>"
             "<p>Список пуст. Нажми кнопку <b>Добавить</b> или отправь <code>/payments add</code>.</p>"
         )
+    if fx_state is None:
+        fx_state = get_payment_fx_rates()
+    summary = payments_totals_summary(items, fx_state=fx_state)
     headers = ["Сервер", "Окончание", "Сумма", "Биллинг"]
     rows = []
     for item in items:
@@ -15546,8 +15778,14 @@ def aggregate_payments_rich_message(items=None, today=None):
         ])
     parts = [
         "<h3>Оплаты серверов</h3>",
-        rich_table(headers, rows, footer=payments_totals_text(items)),
+        rich_table(headers, rows, footer=summary["footer"]),
     ]
+    for line in summary["meta_lines"]:
+        label, sep, val = line.partition(": ")
+        if sep:
+            parts.append(f"<p><b>{rich_text(label)}:</b> {rich_text(val)}</p>")
+        else:
+            parts.append(f"<p>{rich_text(line)}</p>")
     urgent = payments_urgent_lines(items, today=today)
     if urgent:
         parts.append(
@@ -15558,7 +15796,7 @@ def aggregate_payments_rich_message(items=None, today=None):
     return "".join(parts)
 
 
-def aggregate_payments_plain_message(items=None, today=None):
+def aggregate_payments_plain_message(items=None, today=None, fx_state=None):
     items = sorted_payment_items(items)
     lines = ["<b>Оплаты серверов</b>", ALERT_SEPARATOR]
     if not items:
@@ -15568,6 +15806,9 @@ def aggregate_payments_plain_message(items=None, today=None):
             "Добавить сервер: <code>/payments add</code>",
         ]
         return "\n".join(lines)
+    if fx_state is None:
+        fx_state = get_payment_fx_rates()
+    summary = payments_totals_summary(items, fx_state=fx_state)
     for idx, item in enumerate(items, 1):
         name = html.escape(clean_display_text(item.get("name") or "-"))
         expiry = html.escape(format_payment_expiry_cell(item, today=today))
@@ -15578,7 +15819,9 @@ def aggregate_payments_plain_message(items=None, today=None):
         else:
             billing = "-"
         lines.append(f"<b>{idx}. {name}</b> | {expiry} | <code>{amount}</code> | {billing}")
-    lines += [ALERT_SEPARATOR, f"<b>{html.escape(payments_totals_text(items))}</b>"]
+    lines += [ALERT_SEPARATOR, f"<b>{html.escape(summary['footer'])}</b>"]
+    for meta in summary["meta_lines"]:
+        lines.append(f"<i>{html.escape(meta)}</i>")
     urgent = payments_urgent_lines(items, today=today)
     if urgent:
         lines += [
@@ -15632,18 +15875,19 @@ def payments_picker_payload(action, items=None):
     )
 
 
-def send_payments_table(chat_id="", message_id="", edit=False, use_rich=True, today=None):
+def send_payments_table(chat_id="", message_id="", edit=False, use_rich=True, today=None, refresh_fx=False):
     items = sorted_payment_items()
+    fx_state = get_payment_fx_rates(force_refresh=refresh_fx) if items else {}
     markup = payments_main_markup(items)
     want_rich = bool(use_rich or RICH_STATS_ENABLED)
     if want_rich:
-        rich_html = aggregate_payments_rich_message(items=items, today=today)
+        rich_html = aggregate_payments_rich_message(items=items, today=today, fx_state=fx_state)
         if edit and chat_id and message_id:
             if edit_rich_message_text(chat_id, message_id, rich_html, reply_markup=markup):
                 return True
         if send_rich_message(rich_html, reply_markup=markup):
             return True
-    plain_html = aggregate_payments_plain_message(items=items, today=today)
+    plain_html = aggregate_payments_plain_message(items=items, today=today, fx_state=fx_state)
     if edit and chat_id and message_id:
         if edit_message_text(chat_id, message_id, plain_html, reply_markup=markup):
             return True
@@ -15984,7 +16228,7 @@ def handle_payments_callback(callback):
         return True
     if data == "pay:list":
         answer_callback(callback_id, "обновляю")
-        send_payments_table(chat_id=chat_id, message_id=message_id, edit=True)
+        send_payments_table(chat_id=chat_id, message_id=message_id, edit=True, refresh_fx=True)
         return True
     if data == "pay:add":
         clear_payments_dialog_conflicts(chat_id, from_id)

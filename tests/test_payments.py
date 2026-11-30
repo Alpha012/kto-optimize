@@ -1,6 +1,5 @@
 import importlib.util
 import inspect
-import json
 import os
 import tempfile
 import unittest
@@ -23,6 +22,20 @@ collector = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(collector)
 
 
+SAMPLE_FX = {
+    "updated_at": 1796030000,
+    "source": "open.er-api",
+    "rates": {
+        "USD": 1.0,
+        "EUR": 0.9,
+        "RUB": 90.0,
+        "ILS": 3.5,
+        "HKD": 7.8,
+        "GBP": 0.8,
+    },
+}
+
+
 class PaymentsTests(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
@@ -36,13 +49,14 @@ class PaymentsTests(unittest.TestCase):
         self.orig_edit_message = collector.edit_message_text
         self.orig_edit_rich = collector.edit_rich_message_text
         self.orig_answer_cb = collector.answer_callback
+        self.orig_fetch_fx = collector.fetch_payment_fx_rates
 
         collector.STATE_DIR = self.tmpdir.name
         collector.PAYMENTS_FILE = os.path.join(self.tmpdir.name, "payments.json")
         collector.IP_NOTES_FILE = os.path.join(self.tmpdir.name, "ip_notes.json")
         collector.CHAT_ID = "100500"
         collector.ALLOWED_USER_ID = "646296998"
-        collector.PAYMENTS_STATE = {"items": {}, "pending": {}}
+        collector.PAYMENTS_STATE = {"items": {}, "pending": {}, "fx": {}}
         collector.IP_NOTE_STATE = {"notes": {}, "pending": {}}
 
         self.sent_plain = []
@@ -64,6 +78,11 @@ class PaymentsTests(unittest.TestCase):
             self.edited_rich.append((chat_id, message_id, rich_html, reply_markup)) or True
         )
         collector.answer_callback = lambda cid, text="": self.callbacks.append((cid, text))
+        collector.fetch_payment_fx_rates = lambda timeout=5: {
+            "updated_at": collector.now_ts(),
+            "source": "mock",
+            "rates": dict(SAMPLE_FX["rates"]),
+        }
 
     def tearDown(self):
         collector.STATE_DIR = self.orig_state_dir
@@ -76,6 +95,7 @@ class PaymentsTests(unittest.TestCase):
         collector.edit_message_text = self.orig_edit_message
         collector.edit_rich_message_text = self.orig_edit_rich
         collector.answer_callback = self.orig_answer_cb
+        collector.fetch_payment_fx_rates = self.orig_fetch_fx
         self.tmpdir.cleanup()
 
     def test_date_parsing_and_calendar_month_renewal(self):
@@ -103,6 +123,51 @@ class PaymentsTests(unittest.TestCase):
         self.assertEqual(collector.parse_payment_amount("$15"), ("$15", 15.0, "$"))
         self.assertEqual(collector.parse_payment_amount("1 500 ₽"), ("1 500 ₽", 1500.0, "₽"))
         self.assertEqual(collector.parse_payment_amount("50₪"), ("50₪", 50.0, "₪"))
+        self.assertEqual(collector.parse_payment_amount("HK$600"), ("HK$600", 600.0, "HK$"))
+        self.assertEqual(collector.parse_payment_amount("50 бел. руб"), ("50 бел. руб", 50.0, "BYN"))
+
+    def test_fx_payload_parsers_and_conversion_totals(self):
+        r1 = collector.parse_payment_fx_payload("open.er-api", {"rates": {"USD": 1, "EUR": 0.9, "RUB": 82.5, "ILS": 3.3}})
+        self.assertEqual(r1["RUB"], 82.5)
+        self.assertEqual(r1["EUR"], 0.9)
+        self.assertEqual(r1["ILS"], 3.3)
+
+        r2 = collector.parse_payment_fx_payload("jsdelivr-fx", {"usd": {"usd": 1, "eur": 0.91, "rub": 83.0}})
+        self.assertEqual(r2["RUB"], 83.0)
+        self.assertEqual(r2["EUR"], 0.91)
+
+        r3 = collector.parse_payment_fx_payload("cbr-xml-daily", {
+            "Valute": {
+                "USD": {"Value": 80.0, "Nominal": 1},
+                "EUR": {"Value": 88.0, "Nominal": 1},
+                "KZT": {"Value": 16.0, "Nominal": 100},
+            }
+        })
+        self.assertAlmostEqual(r3["RUB"], 80.0)
+        self.assertAlmostEqual(r3["EUR"], 80.0 / 88.0)
+        self.assertAlmostEqual(r3["KZT"], 80.0 / 0.16)
+
+        # Multi-currency conversion math:
+        # 9€ / 0.9 = $10; $15 = $15; 900₽ / 90 = $10; 35₪ / 3.5 = $10 => total $45 / 4 050 ₽
+        items = [
+            {"amount_value": 9.0, "currency": "€"},
+            {"amount_value": 15.0, "currency": "$"},
+            {"amount_value": 900.0, "currency": "₽"},
+            {"amount_value": 35.0, "currency": "₪"},
+        ]
+        fx = {"updated_at": collector.now_ts(), "source": "mock", "rates": dict(SAMPLE_FX["rates"])}
+        summary = collector.payments_totals_summary(items, fx_state=fx)
+        self.assertEqual(summary["total_usd"], 45.0)
+        self.assertEqual(summary["total_rub"], 4050.0)
+        self.assertEqual(summary["footer"], "Всего: 4 | Итого: ≈ $45 / 4 050 ₽")
+        self.assertIn("По валютам: €9 + $15 + 900 ₽ + ₪35", summary["meta_lines"][0])
+        self.assertIn("1$ = 90.00 ₽", summary["meta_lines"][1])
+        self.assertIn("1€ = 100.00 ₽", summary["meta_lines"][1])
+
+        # Offline fallback when no FX rates available
+        offline_summary = collector.payments_totals_summary(items, fx_state={})
+        self.assertIsNone(offline_summary["total_usd"])
+        self.assertEqual(offline_summary["footer"], "Всего: 4 | Итого: €9 + $15 + 900 ₽ + ₪35")
 
     def test_payments_add_interactive_dialog_and_rich_table(self):
         collector.handle_payments_command("/payments add", "100500", "646296998")
@@ -113,14 +178,15 @@ class PaymentsTests(unittest.TestCase):
         handled = collector.handle_pending_payments(
             "100500",
             "646296998",
-            "Чехия (Coolhousing)\n30.12.2026\n12.50€\ncp.coolhousing.net/client\n\n"
-            "Гонконг (V.PS)\n02.12.2026\n19.95 eur\nhttps://vps.hosting/clientarea/",
+            "Чехия (Coolhousing)\n30.12.2026\n9€\ncp.coolhousing.net/client\n\n"
+            "Гонконг (V.PS)\n02.12.2026\n18 eur\nhttps://vps.hosting/clientarea/",
         )
         self.assertTrue(handled)
         self.assertIsNone(collector.peek_pending_payments("100500", "646296998"))
         self.assertEqual(len(collector.PAYMENTS_STATE["items"]), 2)
         self.assertEqual(len(self.sent_rich), 1)
 
+        # 27€ / 0.9 = $30 / 2 700 ₽
         rich_html = collector.aggregate_payments_rich_message(today=date(2026, 11, 30))
         self.assertIn('<table bordered striped>', rich_html)
         self.assertIn('<th align="center">Сервер</th>', rich_html)
@@ -132,28 +198,28 @@ class PaymentsTests(unittest.TestCase):
         self.assertIn('🟡 02.12.2026 (2д)', rich_html)
         self.assertIn('<a href="https://vps.hosting/clientarea/">vps.hosting</a>', rich_html)
         self.assertIn('<a href="https://cp.coolhousing.net/client">cp.coolhousing.net</a>', rich_html)
-        self.assertIn("Всего: 2 | Итого: €32.45", rich_html)
+        self.assertIn("Всего: 2 | Итого: ≈ $30 / 2 700 ₽", rich_html)
+        self.assertIn("<b>По валютам:</b> €27", rich_html)
+        self.assertIn("<b>Курс:</b> 1$ = 90.00 ₽ | 1€ = 100.00 ₽", rich_html)
         self.assertIn("Скоро продление", rich_html)
 
-        # Persistence round-trip
-        collector.PAYMENTS_STATE = {"items": {}, "pending": {}}
+        # Persistence round-trip (items + cached FX rates)
+        collector.PAYMENTS_STATE = {"items": {}, "pending": {}, "fx": {}}
         collector.load_payments_state()
         self.assertEqual(len(collector.PAYMENTS_STATE["items"]), 2)
+        self.assertEqual(collector.PAYMENTS_STATE["fx"]["rates"]["RUB"], 90.0)
 
     def test_payments_invalid_input_keeps_dialog_open_and_updates_existing_name(self):
         collector.handle_payments_command("/payments add", "100500", "646296998")
         self.assertTrue(collector.handle_pending_payments("100500", "646296998", "Только одна строка"))
-        # Dialog stays open for retry
         self.assertIsNotNone(collector.peek_pending_payments("100500", "646296998"))
         self.assertIn("Не получилось разобрать", self.sent_plain[-1][0])
 
-        # Valid 3-line entry (without URL)
         self.assertTrue(collector.handle_pending_payments("100500", "646296998", "Израиль\n15.12.2026\n50₪"))
         self.assertEqual(len(collector.PAYMENTS_STATE["items"]), 1)
         rec = list(collector.PAYMENTS_STATE["items"].values())[0]
         self.assertEqual(rec["billing_url"], "")
 
-        # Re-adding same server name updates existing item instead of duplicating
         collector.handle_payments_command(
             "/payments add\nизраиль\n20.01.2027\n80₪\nhttps://empire-il.co.il/vps/",
             "100500",
@@ -173,7 +239,6 @@ class PaymentsTests(unittest.TestCase):
         )
         item_id = list(collector.PAYMENTS_STATE["items"].keys())[0]
 
-        # Unauthorized user blocked
         self.assertTrue(collector.handle_payments_callback({
             "id": "cb0",
             "data": f"pay:del:{item_id}",
@@ -183,7 +248,6 @@ class PaymentsTests(unittest.TestCase):
         self.assertEqual(self.callbacks[-1], ("cb0", "нет доступа"))
         self.assertIn(item_id, collector.PAYMENTS_STATE["items"])
 
-        # Renew +1 month callback
         self.assertTrue(collector.handle_payments_callback({
             "id": "cb1",
             "data": f"pay:renew:{item_id}",
@@ -193,7 +257,6 @@ class PaymentsTests(unittest.TestCase):
         self.assertEqual(collector.PAYMENTS_STATE["items"][item_id]["expires_at"], "2027-01-10")
         self.assertIn("10.01.2027", self.callbacks[-1][1])
 
-        # Edit callback starts pending edit dialog
         self.assertTrue(collector.handle_payments_callback({
             "id": "cb2",
             "data": f"pay:edit:{item_id}",
@@ -209,7 +272,6 @@ class PaymentsTests(unittest.TestCase):
         self.assertEqual(collector.PAYMENTS_STATE["items"][item_id]["name"], "Швейцария-2")
         self.assertEqual(collector.PAYMENTS_STATE["items"][item_id]["amount"], "12$")
 
-        # Delete callback removes record
         self.assertTrue(collector.handle_payments_callback({
             "id": "cb3",
             "data": f"pay:del:{item_id}",
@@ -221,24 +283,24 @@ class PaymentsTests(unittest.TestCase):
     def test_plain_fallback_and_help_wiring(self):
         collector.send_rich_message = lambda *_a, **_kw: False
         collector.handle_payments_command(
-            "/payments add\nГермания\n01.11.2026\n5€\nhttps://hetzner.com",
+            "/payments add\nГермания\n01.11.2026\n9€\nhttps://hetzner.com",
             "100500",
             "646296998",
         )
         plain = collector.aggregate_payments_plain_message(today=date(2026, 11, 30))
         self.assertIn("🔴 01.11.2026 (-29д)", plain)
         self.assertIn('<a href="https://hetzner.com">hetzner.com</a>', plain)
-        self.assertIn("Итого: €5", plain)
+        self.assertIn("Всего: 1 | Итого: ≈ $10 / 900 ₽", plain)
+        self.assertIn("1$ = 90.00 ₽", plain)
 
-        # Help and build wiring
         self.assertIn("/payments", collector.bot_help_command_names())
         self.assertLessEqual(len(collector.bot_help_message()), 4096)
         self.assertIn("handle_payments_command", inspect.getsource(collector.bot_loop))
         self.assertIn("handle_pending_payments", inspect.getsource(collector.bot_loop))
         self.assertIn("handle_payments_callback", inspect.getsource(collector.bot_loop))
         self.assertIn("pop_pending_payments", inspect.getsource(collector.bot_loop))
-        self.assertEqual(collector.COLLECTOR_BUILD, "v362")
-        self.assertIn('SCRIPT_BUILD="v362"', KTO)
+        self.assertEqual(collector.COLLECTOR_BUILD, "v363")
+        self.assertIn('SCRIPT_BUILD="v363"', KTO)
 
 
 if __name__ == "__main__":
