@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import base64
+import calendar
 import concurrent.futures
 import html
 import hashlib
@@ -23,10 +24,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-COLLECTOR_BUILD = "v361"
+COLLECTOR_BUILD = "v362"
 CONFIG = os.environ.get("KTO_STATS_COLLECTOR_CONFIG", "/etc/kto-stats-collector.conf")
 
 
@@ -383,6 +384,7 @@ IP_LIMIT_FILE = os.path.join(STATE_DIR, "ip_limit.json")
 IP_LIMIT_DB_FILE = os.path.join(STATE_DIR, "ip_limit.sqlite")
 NETWORK_RATE_DB_FILE = os.path.join(STATE_DIR, "network_rate.sqlite")
 IP_NOTES_FILE = os.path.join(STATE_DIR, "ip_notes.json")
+PAYMENTS_FILE = os.path.join(STATE_DIR, "payments.json")
 UPDATE_STATE_FILE = os.path.join(STATE_DIR, "update_state.json")
 REMOTE_CONTROL_FILE = os.path.join(STATE_DIR, "remote_control.json")
 LOCK = threading.RLock()
@@ -400,6 +402,7 @@ REMNA_NODE_STATE = {"nodes": {}}
 PROXY_STATE = {"proxies": {}, "last_poll_at": 0, "falls": {}}
 UPDATE_STATE = {"current": {}, "results": {}, "local": {}, "retry_tokens": {}, "pending": {}}
 IP_NOTE_STATE = {"notes": {}, "pending": {}}
+PAYMENTS_STATE = {"items": {}, "pending": {}}
 REMOTE_CONTROL_STATE = {"paused": False, "paused_at": 0, "paused_by": ""}
 IP_LIMIT_DB = None
 NETWORK_RATE_DB = None
@@ -412,6 +415,8 @@ AUTH_NONCE_LAST_PURGE = 0
 ALERT_SEPARATOR = "➖" * 9
 IP_NOTE_MAX_LENGTH = 160
 IP_NOTE_PENDING_TTL = 600
+PAYMENTS_PENDING_TTL = 900
+PAYMENTS_MAX_ITEMS = 200
 HAPROXY_SESSION_TTL = 1800
 HAPROXY_MAX_ROUTES = 128
 HAPROXY_MAX_TARGETS = 64
@@ -4917,7 +4922,17 @@ def rich_text(value):
     return html.escape(clean_display_text(value if value is not None else "-"))
 
 
-def rich_cell(value, header=False, align="left", rowspan=1, colspan=1, valign=""):
+def rich_safe_href(value):
+    raw = clean_display_text(value or "").strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return ""
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return ""
+    return raw
+
+
+def rich_cell(value, header=False, align="left", rowspan=1, colspan=1, valign="", href=""):
     tag = "th" if header else "td"
     attrs = []
     if align in ("left", "center", "right"):
@@ -4937,7 +4952,11 @@ def rich_cell(value, header=False, align="left", rowspan=1, colspan=1, valign=""
     if colspan > 1:
         attrs.append(f'colspan="{colspan}"')
     attrs_text = f" {' '.join(attrs)}" if attrs else ""
-    return f"<{tag}{attrs_text}>{rich_text(value)}</{tag}>"
+    inner = rich_text(value)
+    safe_url = rich_safe_href(href) if (href and not header) else ""
+    if safe_url:
+        inner = f'<a href="{html.escape(safe_url, quote=True)}">{inner}</a>'
+    return f"<{tag}{attrs_text}>{inner}</{tag}>"
 
 
 def rich_table(headers, rows, caption="", footer=""):
@@ -4958,6 +4977,7 @@ def rich_table(headers, rows, caption="", footer=""):
                         rowspan=cell.get("rowspan", 1),
                         colspan=cell.get("colspan", 1),
                         valign=cell.get("valign", ""),
+                        href=cell.get("href", ""),
                     )
                 )
             else:
@@ -14523,6 +14543,7 @@ def clear_ip_note_dialog_conflicts(chat_id, from_id):
         pop_pending_rename,
         pop_pending_bl_group,
         pop_pending_update_node_list,
+        pop_pending_payments,
     ):
         try:
             popper(chat_id, from_id)
@@ -15079,6 +15100,946 @@ def remote_mutation_blocked_message(command):
     ])
 
 
+PAYMENT_CURRENCY_PATTERNS = (
+    (r"(?:€|\beur\b|евро)", "€"),
+    (r"(?:\$|\busdt\b|\busdc\b|\busd\b|долл\w*|бакс\w*)", "$"),
+    (r"(?:₽|\brub\b|руб\w*|(?<=\d)\s*р(?:\.|$|\s))", "₽"),
+    (r"(?:₪|\bils\b|шек\w*)", "₪"),
+    (r"(?:£|\bgbp\b|фунт\w*)", "£"),
+    (r"(?:₴|\buah\b|грн\w*)", "₴"),
+    (r"(?:zł|\bpln\b|злот\w*)", "zł"),
+    (r"(?:\bczk\b|крон\w*)", "CZK"),
+    (r"(?:₸|\bkzt\b|тенге)", "₸"),
+    (r"(?:₺|\btry\b|лир\w*)", "₺"),
+    (r"(?:\bchf\b|франк\w*)", "CHF"),
+    (r"(?:\bbyn\b|бел\.?\s*руб\w*)", "BYN"),
+)
+PAYMENT_CURRENCY_ORDER = ("€", "$", "₽", "₪", "£", "₴", "zł", "CZK", "CHF", "₸", "₺", "BYN")
+
+
+def payment_today_date(today=None):
+    if isinstance(today, date) and not isinstance(today, datetime):
+        return today
+    if isinstance(today, datetime):
+        return today.date()
+    return datetime.fromtimestamp(now_ts()).date()
+
+
+def normalize_payment_url(raw):
+    value = clean_display_text(raw or "").strip()
+    if not value or value.lower() in ("-", "—", "–", "нет", "none", "n/a", "null"):
+        return ""
+    if any(ch.isspace() for ch in value):
+        raise ValueError("ссылка не должна содержать пробелы")
+    if "://" not in value:
+        if ":" in value.split("/", 1)[0]:
+            scheme_candidate = value.split(":", 1)[0].lower()
+            if scheme_candidate and not re.fullmatch(r"[a-z0-9.-]+", scheme_candidate):
+                raise ValueError("некорректная ссылка")
+            if scheme_candidate in ("javascript", "data", "file", "vbscript", "ftp", "mailto"):
+                raise ValueError("поддерживаются только http:// и https:// ссылки")
+        host_part = value.split("/", 1)[0].split(":", 1)[0]
+        if "." not in host_part:
+            raise ValueError("некорректная ссылка биллинга (пример: https://bill.host.com)")
+        value = "https://" + value
+    parsed = urllib.parse.urlparse(value)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError("поддерживаются только http:// и https:// ссылки")
+    host = parsed.hostname or ""
+    if not host or ("." not in host and host != "localhost"):
+        raise ValueError("некорректный домен в ссылке биллинга")
+    return value[:400]
+
+
+def payment_url_label(url):
+    safe = rich_safe_href(url)
+    if not safe:
+        return "-"
+    parsed = urllib.parse.urlparse(safe)
+    label = (parsed.hostname or safe).strip()
+    if label.lower().startswith("www."):
+        label = label[4:]
+    if len(label) > 28:
+        label = label[:27] + "…"
+    return label or "ссылка"
+
+
+def parse_payment_date(raw, today=None):
+    value = clean_display_text(raw or "").strip()
+    if not value or value in ("-", "—", "–"):
+        return "", "-"
+    ref_today = payment_today_date(today)
+
+    # ISO: YYYY-MM-DD or YYYY.MM.DD or YYYY/MM/DD
+    m = re.fullmatch(r"(\d{4})[.\-/](\d{1,2})[.\-/](\d{1,2})", value)
+    if m:
+        year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        try:
+            dt = date(year, month, day)
+        except ValueError:
+            raise ValueError(f"некорректная дата: {value}")
+        return dt.isoformat(), dt.strftime("%d.%m.%Y")
+
+    # DD.MM.YYYY or DD.MM.YY or DD/MM/YYYY or DD-MM-YYYY
+    m = re.fullmatch(r"(\d{1,2})[.\-/](\d{1,2})[.\-/](\d{2,4})", value)
+    if m:
+        day, month, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if year < 100:
+            year += 2000
+        try:
+            dt = date(year, month, day)
+        except ValueError:
+            raise ValueError(f"некорректная дата: {value}")
+        return dt.isoformat(), dt.strftime("%d.%m.%Y")
+
+    # DD.MM or DD/MM (auto-pick year; if >30 days in past, roll to next year)
+    m = re.fullmatch(r"(\d{1,2})[.\-/](\d{1,2})", value)
+    if m:
+        day, month = int(m.group(1)), int(m.group(2))
+        year = ref_today.year
+        try:
+            dt = date(year, month, day)
+        except ValueError:
+            if month == 2 and day == 29:
+                next_leap = year + 1
+                while not calendar.isleap(next_leap):
+                    next_leap += 1
+                dt = date(next_leap, 2, 29)
+                return dt.isoformat(), dt.strftime("%d.%m.%Y")
+            raise ValueError(f"некорректная дата: {value}")
+        if dt < ref_today - timedelta(days=30):
+            next_year = year + 1
+            if month == 2 and day == 29 and not calendar.isleap(next_year):
+                day = 28
+            dt = date(next_year, month, day)
+        return dt.isoformat(), dt.strftime("%d.%m.%Y")
+
+    # Free-text expiry fallback (e.g. "бессрочно", "15 число")
+    return "", value[:64]
+
+
+def add_months_to_iso_date(iso_date, months=1):
+    raw = str(iso_date or "").strip()
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", raw)
+    if not m:
+        raise ValueError("у этой записи нет стандартной даты окончания")
+    year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    total_months = (year * 12 + (month - 1)) + int(months)
+    new_year = total_months // 12
+    new_month = (total_months % 12) + 1
+    max_day = calendar.monthrange(new_year, new_month)[1]
+    dt = date(new_year, new_month, min(day, max_day))
+    return dt.isoformat(), dt.strftime("%d.%m.%Y")
+
+
+def format_payment_number(value):
+    try:
+        num = float(value)
+    except Exception:
+        return "0"
+    if abs(num - round(num)) < 1e-9:
+        return str(int(round(num)))
+    return f"{num:.2f}"
+
+
+def parse_payment_amount(raw):
+    display = clean_display_text(raw or "").strip()[:64]
+    if not display:
+        raise ValueError("сумма платежа не указана")
+    currency = ""
+    lowered = display.lower()
+    for pattern, symbol in PAYMENT_CURRENCY_PATTERNS:
+        if re.search(pattern, lowered, flags=re.IGNORECASE):
+            currency = symbol
+            break
+    # Extract numeric part (supports "1 500", "19,95", "19.95")
+    compact = re.sub(r"(?<=\d)[\s\u00a0](?=\d{3}(?:\D|$))", "", display)
+    num_match = re.search(r"(\d+(?:[.,]\d+)?)", compact)
+    amount_value = None
+    if num_match:
+        try:
+            amount_value = round(float(num_match.group(1).replace(",", ".")), 2)
+        except Exception:
+            amount_value = None
+    return display, amount_value, currency
+
+
+def format_currency_total(amount_value, currency):
+    num_text = format_payment_number(amount_value)
+    if currency in ("€", "$", "£", "₪"):
+        return f"{currency}{num_text}"
+    if currency:
+        return f"{num_text} {currency}"
+    return num_text
+
+
+def clean_payment_item(item_id, item):
+    if not isinstance(item, dict):
+        return None
+    pid = str(item_id or item.get("id") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", pid):
+        return None
+    name = clean_display_text(item.get("name") or "").strip()[:120]
+    if not name:
+        return None
+    expires_at = str(item.get("expires_at") or "").strip()[:16]
+    if expires_at and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", expires_at):
+        expires_at = ""
+    expires_raw = clean_display_text(item.get("expires_raw") or "").strip()[:64]
+    if expires_at and not expires_raw:
+        try:
+            y, mo, d = (int(p) for p in expires_at.split("-"))
+            expires_raw = date(y, mo, d).strftime("%d.%m.%Y")
+        except Exception:
+            expires_at = ""
+    if not expires_raw:
+        expires_raw = "-"
+    amount_raw = clean_display_text(item.get("amount") or "-").strip()[:64] or "-"
+    try:
+        amount_display, parsed_val, parsed_cur = parse_payment_amount(amount_raw)
+    except Exception:
+        amount_display, parsed_val, parsed_cur = amount_raw, None, ""
+    amount_value = item.get("amount_value")
+    if amount_value is not None:
+        try:
+            amount_value = round(float(amount_value), 2)
+        except Exception:
+            amount_value = parsed_val
+    else:
+        amount_value = parsed_val
+    currency = clean_display_text(item.get("currency") or parsed_cur).strip()[:12]
+    billing_url = ""
+    raw_url = item.get("billing_url") or ""
+    if raw_url:
+        try:
+            billing_url = normalize_payment_url(raw_url)
+        except Exception:
+            billing_url = ""
+    try:
+        created_at = max(0, int(item.get("created_at") or 0))
+    except Exception:
+        created_at = 0
+    try:
+        updated_at = max(0, int(item.get("updated_at") or created_at))
+    except Exception:
+        updated_at = created_at
+    return {
+        "id": pid,
+        "name": name,
+        "expires_at": expires_at,
+        "expires_raw": expires_raw,
+        "amount": amount_display,
+        "amount_value": amount_value,
+        "currency": currency,
+        "billing_url": billing_url,
+        "created_at": created_at,
+        "updated_at": updated_at,
+    }
+
+
+def load_payments_state():
+    global PAYMENTS_STATE
+    os.makedirs(STATE_DIR, exist_ok=True)
+    try:
+        with open(PAYMENTS_FILE, "r", encoding="utf-8") as fh:
+            loaded = json.load(fh)
+    except Exception:
+        loaded = {}
+    raw_items = loaded.get("items") if isinstance(loaded, dict) else {}
+    raw_pending = loaded.get("pending") if isinstance(loaded, dict) else {}
+    clean_items = {}
+    if isinstance(raw_items, dict):
+        for key, item in raw_items.items():
+            cleaned = clean_payment_item(key, item)
+            if cleaned is not None:
+                clean_items[cleaned["id"]] = cleaned
+            if len(clean_items) >= PAYMENTS_MAX_ITEMS:
+                break
+    clean_pending = {}
+    current = now_ts()
+    if isinstance(raw_pending, dict):
+        for key, item in raw_pending.items():
+            if not isinstance(item, dict):
+                continue
+            created_at = int(item.get("created_at") or 0)
+            if current - created_at <= PAYMENTS_PENDING_TTL:
+                clean_pending[str(key)[:160]] = item
+    PAYMENTS_STATE = {"items": clean_items, "pending": clean_pending}
+
+
+def save_payments_state():
+    atomic_write(PAYMENTS_FILE, json.dumps(PAYMENTS_STATE, ensure_ascii=False, indent=2, sort_keys=True))
+
+
+def set_pending_payments(chat_id, from_id, action="add", item_id=""):
+    key = pending_key(chat_id, from_id)
+    with LOCK:
+        PAYMENTS_STATE.setdefault("pending", {})[key] = {
+            "action": str(action or "add"),
+            "item_id": str(item_id or ""),
+            "created_at": now_ts(),
+        }
+        save_payments_state()
+
+
+def pop_pending_payments(chat_id, from_id):
+    key = pending_key(chat_id, from_id)
+    with LOCK:
+        item = PAYMENTS_STATE.setdefault("pending", {}).pop(key, None)
+        if item is not None:
+            save_payments_state()
+        return dict(item) if isinstance(item, dict) else None
+
+
+def peek_pending_payments(chat_id, from_id):
+    key = pending_key(chat_id, from_id)
+    with LOCK:
+        item = PAYMENTS_STATE.setdefault("pending", {}).get(key)
+        if not isinstance(item, dict):
+            return None
+        if now_ts() - int(item.get("created_at") or 0) > PAYMENTS_PENDING_TTL:
+            PAYMENTS_STATE.setdefault("pending", {}).pop(key, None)
+            save_payments_state()
+            return None
+        return dict(item)
+
+
+def clear_payments_dialog_conflicts(chat_id, from_id):
+    for popper in (
+        pop_pending_ip_note,
+        pop_pending_ip_limit,
+        pop_pending_haproxy,
+        pop_pending_sni,
+        pop_pending_rename,
+        pop_pending_bl_group,
+        pop_pending_update_node_list,
+    ):
+        try:
+            popper(chat_id, from_id)
+        except Exception as exc:
+            log(f"payments pending cleanup failed handler={popper.__name__}: {exc}")
+
+
+def payment_days_left(item, today=None):
+    iso = str((item or {}).get("expires_at") or "").strip()
+    if not iso:
+        return None
+    try:
+        y, mo, d = (int(p) for p in iso.split("-"))
+        return (date(y, mo, d) - payment_today_date(today)).days
+    except Exception:
+        return None
+
+
+def sorted_payment_items(items=None):
+    if items is None:
+        with LOCK:
+            items = [dict(v) for v in PAYMENTS_STATE.get("items", {}).values()]
+    def _sort_key(item):
+        iso = str(item.get("expires_at") or "").strip()
+        name_key = natural_sort_key(item.get("name") or "")
+        if iso and re.fullmatch(r"\d{4}-\d{2}-\d{2}", iso):
+            return (0, iso, name_key, str(item.get("id") or ""))
+        return (1, "9999-99-99", name_key, str(item.get("id") or ""))
+    return sorted(items, key=_sort_key)
+
+
+def find_payment_item(query):
+    raw = clean_display_text(query or "").strip()
+    if not raw:
+        return None
+    items = sorted_payment_items()
+    index_str = raw.lstrip("#")
+    if index_str.isdigit():
+        idx = int(index_str) - 1
+        if 0 <= idx < len(items):
+            return items[idx]
+    lowered = raw.casefold()
+    for item in items:
+        if str(item.get("id") or "").casefold() == lowered:
+            return item
+    for item in items:
+        if str(item.get("name") or "").casefold() == lowered:
+            return item
+    matches = [item for item in items if lowered in str(item.get("name") or "").casefold()]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def format_payment_expiry_cell(item, today=None):
+    display = clean_display_text(item.get("expires_raw") or "-") or "-"
+    days = payment_days_left(item, today=today)
+    if days is None:
+        return display
+    if days < 0:
+        return f"🔴 {display} (-{abs(days)}д)"
+    if days == 0:
+        return f"🔴 {display} (сегодня)"
+    if days <= 3:
+        return f"🟡 {display} ({days}д)"
+    return f"{display} ({days}д)"
+
+
+def payments_totals_text(items):
+    sums = {}
+    for item in items:
+        val = item.get("amount_value")
+        if val is None:
+            continue
+        cur = str(item.get("currency") or "").strip()
+        sums[cur] = round(sums.get(cur, 0.0) + float(val), 2)
+    parts = [f"Всего: {len(items)}"]
+    if sums:
+        ordered = []
+        for cur in PAYMENT_CURRENCY_ORDER:
+            if cur in sums:
+                ordered.append(format_currency_total(sums.pop(cur), cur))
+        for cur in sorted(sums.keys()):
+            if cur:
+                ordered.append(format_currency_total(sums[cur], cur))
+        if "" in sums:
+            ordered.append(format_currency_total(sums[""], ""))
+        if ordered:
+            parts.append("Итого: " + " + ".join(ordered))
+    return " | ".join(parts)
+
+
+def payments_urgent_lines(items, today=None):
+    urgent = []
+    for item in items:
+        days = payment_days_left(item, today=today)
+        if days is None or days > 3:
+            continue
+        name = clean_display_text(item.get("name") or "-")
+        amount = clean_display_text(item.get("amount") or "-")
+        if days < 0:
+            status = f"просрочен {abs(days)}д"
+        elif days == 0:
+            status = "оплата сегодня"
+        else:
+            status = f"через {days}д"
+        urgent.append(f"{name} ({amount}) — {status}")
+    return urgent
+
+
+def aggregate_payments_rich_message(items=None, today=None):
+    items = sorted_payment_items(items)
+    if not items:
+        return (
+            "<h3>Оплаты серверов</h3>"
+            "<p>Список пуст. Нажми кнопку <b>Добавить</b> или отправь <code>/payments add</code>.</p>"
+        )
+    headers = ["Сервер", "Окончание", "Сумма", "Биллинг"]
+    rows = []
+    for item in items:
+        url = str(item.get("billing_url") or "").strip()
+        if url:
+            billing_cell = {"value": payment_url_label(url), "align": "left", "href": url}
+        else:
+            billing_cell = ("-", "center")
+        rows.append([
+            (clean_display_text(item.get("name") or "-"), "left"),
+            (format_payment_expiry_cell(item, today=today), "center"),
+            (clean_display_text(item.get("amount") or "-"), "right"),
+            billing_cell,
+        ])
+    parts = [
+        "<h3>Оплаты серверов</h3>",
+        rich_table(headers, rows, footer=payments_totals_text(items)),
+    ]
+    urgent = payments_urgent_lines(items, today=today)
+    if urgent:
+        parts.append(
+            "<p><b>Скоро продление:</b></p><blockquote>"
+            + "<br/>".join(rich_text(line) for line in urgent)
+            + "</blockquote>"
+        )
+    return "".join(parts)
+
+
+def aggregate_payments_plain_message(items=None, today=None):
+    items = sorted_payment_items(items)
+    lines = ["<b>Оплаты серверов</b>", ALERT_SEPARATOR]
+    if not items:
+        lines += [
+            "Список пуст.",
+            "",
+            "Добавить сервер: <code>/payments add</code>",
+        ]
+        return "\n".join(lines)
+    for idx, item in enumerate(items, 1):
+        name = html.escape(clean_display_text(item.get("name") or "-"))
+        expiry = html.escape(format_payment_expiry_cell(item, today=today))
+        amount = html.escape(clean_display_text(item.get("amount") or "-"))
+        url = rich_safe_href(item.get("billing_url") or "")
+        if url:
+            billing = f'<a href="{html.escape(url, quote=True)}">{html.escape(payment_url_label(url))}</a>'
+        else:
+            billing = "-"
+        lines.append(f"<b>{idx}. {name}</b> | {expiry} | <code>{amount}</code> | {billing}")
+    lines += [ALERT_SEPARATOR, f"<b>{html.escape(payments_totals_text(items))}</b>"]
+    urgent = payments_urgent_lines(items, today=today)
+    if urgent:
+        lines += [
+            "",
+            "<b>Скоро продление:</b>",
+            "<blockquote>" + "\n".join(html.escape(line) for line in urgent) + "</blockquote>",
+        ]
+    return "\n".join(lines)
+
+
+def payments_main_markup(items=None):
+    items = sorted_payment_items(items)
+    rows = [[
+        {"text": "➕ Добавить", "callback_data": "pay:add"},
+        {"text": "🔄 Обновить", "callback_data": "pay:list"},
+    ]]
+    if items:
+        rows.append([
+            {"text": "✅ +1 мес", "callback_data": "pay:renew_menu"},
+            {"text": "✏️ Изменить", "callback_data": "pay:edit_menu"},
+            {"text": "🗑 Удалить", "callback_data": "pay:del_menu"},
+        ])
+    return {"inline_keyboard": rows}
+
+
+def payments_picker_payload(action, items=None):
+    items = sorted_payment_items(items)
+    titles = {
+        "renew": ("Продлить сервер (+1 мес)", "Выбери сервер, который ты оплатил — дата сдвинется на +1 месяц:"),
+        "edit": ("Редактировать сервер", "Выбери сервер для изменения:"),
+        "del": ("Удалить сервер", "Выбери сервер для удаления из таблицы:"),
+    }
+    title, hint = titles.get(action, ("Оплаты серверов", "Выбери сервер:"))
+    if not items:
+        return (
+            f"<b>{title}</b>\n{ALERT_SEPARATOR}\nСписок серверов пуст.",
+            {"inline_keyboard": [[{"text": "⬅️ Назад", "callback_data": "pay:list"}]]},
+        )
+    rows = []
+    for idx, item in enumerate(items, 1):
+        name = clean_display_text(item.get("name") or "-")[:26]
+        exp = clean_display_text(item.get("expires_raw") or "-")[:12]
+        rows.append([{
+            "text": f"{idx}. {name} ({exp})",
+            "callback_data": f"pay:{action}:{item['id']}",
+        }])
+    rows.append([{"text": "⬅️ Назад", "callback_data": "pay:list"}])
+    return (
+        f"<b>{title}</b>\n{ALERT_SEPARATOR}\n{hint}",
+        {"inline_keyboard": rows},
+    )
+
+
+def send_payments_table(chat_id="", message_id="", edit=False, use_rich=True, today=None):
+    items = sorted_payment_items()
+    markup = payments_main_markup(items)
+    want_rich = bool(use_rich or RICH_STATS_ENABLED)
+    if want_rich:
+        rich_html = aggregate_payments_rich_message(items=items, today=today)
+        if edit and chat_id and message_id:
+            if edit_rich_message_text(chat_id, message_id, rich_html, reply_markup=markup):
+                return True
+        if send_rich_message(rich_html, reply_markup=markup):
+            return True
+    plain_html = aggregate_payments_plain_message(items=items, today=today)
+    if edit and chat_id and message_id:
+        if edit_message_text(chat_id, message_id, plain_html, reply_markup=markup):
+            return True
+    return bool(send_message(plain_html, reply_markup=markup))
+
+
+def payments_add_prompt():
+    return "\n".join([
+        "<b>Добавить оплату сервера</b>",
+        ALERT_SEPARATOR,
+        "Напиши данные следующим сообщением — каждое поле с новой строки:",
+        "",
+        "<code>Название сервера\n"
+        "Дата окончания (ДД.ММ.ГГГГ)\n"
+        "Сумма платежа (напр. 15$, 19.95€, 1500₽)\n"
+        "Ссылка на биллинг (или - если нет)</code>",
+        "",
+        "<i>Можно сразу несколько серверов одним сообщением — раздели их пустой строкой.</i>",
+        "Отмена: <code>/cancel</code>",
+    ])
+
+
+def payments_edit_prompt(item):
+    current_lines = [
+        clean_display_text(item.get("name") or "-"),
+        clean_display_text(item.get("expires_raw") or "-"),
+        clean_display_text(item.get("amount") or "-"),
+        clean_display_text(item.get("billing_url") or "-"),
+    ]
+    return "\n".join([
+        "<b>Редактирование оплаты</b>",
+        ALERT_SEPARATOR,
+        "Отправь обновлённые данные (можно скопировать блок ниже и поправить нужное):",
+        "",
+        f"<code>{html.escape(chr(10).join(current_lines))}</code>",
+        "",
+        "Отмена: <code>/cancel</code>",
+    ])
+
+
+def parse_single_payment_block(lines, today=None):
+    cleaned = [line.strip() for line in lines if line.strip()]
+    if not cleaned:
+        raise ValueError("пустой блок")
+    # Also accept single-line pipe format: name | date | amount | url
+    if len(cleaned) == 1 and "|" in cleaned[0]:
+        parts = [p.strip() for p in cleaned[0].split("|")]
+        cleaned = [p for p in parts if p] if len(parts) >= 3 else parts
+    if len(cleaned) < 3:
+        raise ValueError(
+            "нужно минимум 3 строки через Enter: название, дата окончания, сумма (4-я строка — ссылка биллинга)"
+        )
+    name = clean_display_text(cleaned[0]).strip()[:120]
+    if not name:
+        raise ValueError("пустое название сервера")
+    expires_at, expires_raw = parse_payment_date(cleaned[1], today=today)
+    amount_display, amount_value, currency = parse_payment_amount(cleaned[2])
+    raw_url = cleaned[3] if len(cleaned) >= 4 else ""
+    billing_url = normalize_payment_url(raw_url)
+    return {
+        "name": name,
+        "expires_at": expires_at,
+        "expires_raw": expires_raw,
+        "amount": amount_display,
+        "amount_value": amount_value,
+        "currency": currency,
+        "billing_url": billing_url,
+    }
+
+
+def parse_payment_blocks(text, today=None):
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw:
+        raise ValueError("пустое сообщение")
+    raw_blocks = [block.strip() for block in re.split(r"\n\s*\n+", raw) if block.strip()]
+    parsed = []
+    for idx, block in enumerate(raw_blocks, 1):
+        lines = block.split("\n")
+        try:
+            parsed.append(parse_single_payment_block(lines, today=today))
+        except ValueError as exc:
+            if len(raw_blocks) > 1:
+                raise ValueError(f"блок #{idx}: {exc}")
+            raise
+    return parsed
+
+
+def upsert_payment_records(entries, edit_item_id=""):
+    ts = now_ts()
+    saved = []
+    with LOCK:
+        items = PAYMENTS_STATE.setdefault("items", {})
+        if edit_item_id:
+            if edit_item_id not in items:
+                return []
+            entry = entries[0]
+            existing = items[edit_item_id]
+            updated = clean_payment_item(edit_item_id, {
+                **existing,
+                **entry,
+                "id": edit_item_id,
+                "updated_at": ts,
+            })
+            if updated is not None:
+                items[edit_item_id] = updated
+                saved.append(("updated", updated))
+        else:
+            for entry in entries:
+                existing_id = ""
+                target_cf = entry["name"].casefold()
+                for pid, cur in items.items():
+                    if str(cur.get("name") or "").casefold() == target_cf:
+                        existing_id = pid
+                        break
+                if existing_id:
+                    existing = items[existing_id]
+                    updated = clean_payment_item(existing_id, {
+                        **existing,
+                        **entry,
+                        "id": existing_id,
+                        "updated_at": ts,
+                    })
+                    if updated is not None:
+                        items[existing_id] = updated
+                        saved.append(("updated", updated))
+                else:
+                    if len(items) >= PAYMENTS_MAX_ITEMS:
+                        raise ValueError(f"достигнут лимит записей ({PAYMENTS_MAX_ITEMS})")
+                    new_id = uuid.uuid4().hex[:8]
+                    while new_id in items:
+                        new_id = uuid.uuid4().hex[:8]
+                    created = clean_payment_item(new_id, {
+                        **entry,
+                        "id": new_id,
+                        "created_at": ts,
+                        "updated_at": ts,
+                    })
+                    if created is not None:
+                        items[new_id] = created
+                        saved.append(("added", created))
+        save_payments_state()
+    return saved
+
+
+def delete_payment_record(item_id):
+    with LOCK:
+        removed = PAYMENTS_STATE.setdefault("items", {}).pop(str(item_id or ""), None)
+        if removed is not None:
+            save_payments_state()
+        return dict(removed) if isinstance(removed, dict) else None
+
+
+def renew_payment_record(item_id, months=1):
+    with LOCK:
+        items = PAYMENTS_STATE.setdefault("items", {})
+        item = items.get(str(item_id or ""))
+        if not isinstance(item, dict):
+            return None
+        new_iso, new_raw = add_months_to_iso_date(item.get("expires_at"), months=months)
+        updated = clean_payment_item(item["id"], {
+            **item,
+            "expires_at": new_iso,
+            "expires_raw": new_raw,
+            "updated_at": now_ts(),
+        })
+        if updated is not None:
+            items[item["id"]] = updated
+            save_payments_state()
+        return updated
+
+
+def handle_payments_command(text, chat_id="", from_id=""):
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    first_line, _, rest_lines = raw.partition("\n")
+    tokens = first_line.split(maxsplit=2)
+    sub = tokens[1].strip().lower() if len(tokens) > 1 else ""
+    arg = tokens[2].strip() if len(tokens) > 2 else ""
+
+    if not sub or sub in ("list", "show", "table"):
+        if chat_id and from_id:
+            pop_pending_payments(chat_id, from_id)
+        send_payments_table()
+        return
+
+    if sub in ("add", "new"):
+        if rest_lines.strip():
+            # Allow instant one-shot multiline "/payments add\nСервер\n30.12.2026\n15€\nhttps://..."
+            if chat_id and from_id:
+                pop_pending_payments(chat_id, from_id)
+            try:
+                entries = parse_payment_blocks(rest_lines)
+                saved = upsert_payment_records(entries)
+            except ValueError as exc:
+                send_message(f"<b>Ошибка формата:</b> {html.escape(str(exc))}\n\n" + payments_add_prompt())
+                return
+            summary = ", ".join(html.escape(item["name"]) for _act, item in saved)
+            send_message(f"<b>Сохранено ({len(saved)}):</b> {summary}")
+            send_payments_table()
+            return
+        if chat_id and from_id:
+            clear_payments_dialog_conflicts(chat_id, from_id)
+            set_pending_payments(chat_id, from_id, "add")
+        send_message(payments_add_prompt())
+        return
+
+    if sub in ("edit", "upd", "update"):
+        if not arg:
+            body, markup = payments_picker_payload("edit")
+            send_message(body, reply_markup=markup)
+            return
+        target = find_payment_item(arg)
+        if not target:
+            send_message(f"<b>Сервер не найден:</b> <code>{html.escape(arg)}</code>")
+            return
+        if chat_id and from_id:
+            clear_payments_dialog_conflicts(chat_id, from_id)
+            set_pending_payments(chat_id, from_id, "edit", target["id"])
+        send_message(payments_edit_prompt(target))
+        return
+
+    if sub in ("renew", "pay", "prolong", "+1m"):
+        if not arg:
+            body, markup = payments_picker_payload("renew")
+            send_message(body, reply_markup=markup)
+            return
+        target = find_payment_item(arg)
+        if not target:
+            send_message(f"<b>Сервер не найден:</b> <code>{html.escape(arg)}</code>")
+            return
+        try:
+            updated = renew_payment_record(target["id"], months=1)
+        except ValueError as exc:
+            send_message(f"<b>Не удалось продлить:</b> {html.escape(str(exc))}")
+            return
+        send_message(
+            f"<b>Продлено (+1 мес):</b> {html.escape(updated['name'])} → <code>{html.escape(updated['expires_raw'])}</code>"
+        )
+        send_payments_table()
+        return
+
+    if sub in ("del", "delete", "rm", "remove"):
+        if not arg:
+            body, markup = payments_picker_payload("del")
+            send_message(body, reply_markup=markup)
+            return
+        target = find_payment_item(arg)
+        if not target:
+            send_message(f"<b>Сервер не найден:</b> <code>{html.escape(arg)}</code>")
+            return
+        delete_payment_record(target["id"])
+        send_message(f"<b>Удалено из оплат:</b> {html.escape(target['name'])}")
+        send_payments_table()
+        return
+
+    send_message(
+        "<b>Команды оплат</b>\n"
+        f"{ALERT_SEPARATOR}\n"
+        "<code>/payments</code> — показать таблицу оплат\n"
+        "<code>/payments add</code> — добавить сервер (через Enter)\n"
+        "<code>/payments edit [номер|имя]</code> — изменить запись\n"
+        "<code>/payments renew [номер|имя]</code> — продлить дату на +1 мес\n"
+        "<code>/payments del [номер|имя]</code> — удалить сервер"
+    )
+
+
+def handle_pending_payments(chat_id, from_id, text):
+    pending = peek_pending_payments(chat_id, from_id)
+    if not pending:
+        return False
+    action = str(pending.get("action") or "add")
+    item_id = str(pending.get("item_id") or "")
+    try:
+        entries = parse_payment_blocks(text)
+        if action == "edit":
+            if len(entries) != 1:
+                raise ValueError("при редактировании отправь данные одного сервера")
+            saved = upsert_payment_records(entries, edit_item_id=item_id)
+            if not saved:
+                pop_pending_payments(chat_id, from_id)
+                send_message("<b>Запись уже удалена.</b>")
+                return True
+        else:
+            saved = upsert_payment_records(entries)
+    except ValueError as exc:
+        send_message(
+            f"<b>Не получилось разобрать данные:</b> {html.escape(str(exc))}\n\n"
+            "Отправь ещё раз (каждое поле с новой строки):\n"
+            "<code>Название сервера\n"
+            "Дата окончания (ДД.ММ.ГГГГ)\n"
+            "Сумма платежа\n"
+            "Ссылка на биллинг (или -)</code>\n\n"
+            "Отмена: <code>/cancel</code>"
+        )
+        return True
+
+    pop_pending_payments(chat_id, from_id)
+    if len(saved) == 1:
+        act, rec = saved[0]
+        verb = "Обновлено" if act == "updated" else "Добавлено"
+        url_str = rich_safe_href(rec.get("billing_url") or "")
+        url_line = (
+            f'Биллинг: <a href="{html.escape(url_str, quote=True)}">{html.escape(payment_url_label(url_str))}</a>'
+            if url_str
+            else "Биллинг: -"
+        )
+        send_message(
+            f"<b>{verb}</b>\n"
+            f"{ALERT_SEPARATOR}\n"
+            f"{detail_line('Сервер', rec['name'])}\n"
+            f"{detail_line('Окончание', rec['expires_raw'])}\n"
+            f"{detail_line('Сумма', rec['amount'])}\n"
+            f"{url_line}"
+        )
+    else:
+        lines = [f"<b>Сохранено серверов: {len(saved)}</b>", ALERT_SEPARATOR]
+        for act, rec in saved:
+            mark = "обн." if act == "updated" else "нов."
+            lines.append(
+                f"• <b>{html.escape(rec['name'])}</b> ({mark}) — {html.escape(rec['expires_raw'])}, "
+                f"<code>{html.escape(rec['amount'])}</code>"
+            )
+        send_message("\n".join(lines))
+    send_payments_table()
+    return True
+
+
+def handle_payments_callback(callback):
+    callback_id = str(callback.get("id") or "")
+    data = str(callback.get("data") or "")
+    from_id = str((callback.get("from") or {}).get("id") or "")
+    message = callback.get("message") or {}
+    chat_id = str((message.get("chat") or {}).get("id") or CHAT_ID)
+    message_id = str(message.get("message_id") or "")
+    if not data.startswith("pay:"):
+        return False
+    if chat_id != str(CHAT_ID) or from_id != ALLOWED_USER_ID:
+        answer_callback(callback_id, "нет доступа")
+        return True
+    if data == "pay:list":
+        answer_callback(callback_id, "обновляю")
+        send_payments_table(chat_id=chat_id, message_id=message_id, edit=True)
+        return True
+    if data == "pay:add":
+        clear_payments_dialog_conflicts(chat_id, from_id)
+        set_pending_payments(chat_id, from_id, "add")
+        answer_callback(callback_id, "жду данные")
+        send_message(payments_add_prompt())
+        return True
+    if data in ("pay:edit_menu", "pay:renew_menu", "pay:del_menu"):
+        action = data.split(":", 1)[1].replace("_menu", "")
+        answer_callback(callback_id)
+        body, markup = payments_picker_payload(action)
+        if not edit_message_text(chat_id, message_id, body, reply_markup=markup):
+            send_message(body, reply_markup=markup)
+        return True
+    parts = data.split(":", 2)
+    if len(parts) != 3:
+        answer_callback(callback_id)
+        return True
+    action, item_id = parts[1], parts[2].strip()
+    if action == "edit":
+        with LOCK:
+            target = dict(PAYMENTS_STATE.get("items", {}).get(item_id) or {})
+        if not target:
+            answer_callback(callback_id, "не найден")
+            send_payments_table(chat_id=chat_id, message_id=message_id, edit=True)
+            return True
+        clear_payments_dialog_conflicts(chat_id, from_id)
+        set_pending_payments(chat_id, from_id, "edit", item_id)
+        answer_callback(callback_id, "жду новые данные")
+        send_message(payments_edit_prompt(target))
+        return True
+    if action == "renew":
+        try:
+            updated = renew_payment_record(item_id, months=1)
+        except ValueError as exc:
+            answer_callback(callback_id, str(exc)[:180])
+            return True
+        if not updated:
+            answer_callback(callback_id, "не найден")
+        else:
+            answer_callback(callback_id, f"продлён до {updated['expires_raw']}")
+        send_payments_table(chat_id=chat_id, message_id=message_id, edit=True)
+        return True
+    if action == "del":
+        removed = delete_payment_record(item_id)
+        if not removed:
+            answer_callback(callback_id, "не найден")
+        else:
+            answer_callback(callback_id, f"удалён: {removed['name'][:40]}")
+        send_payments_table(chat_id=chat_id, message_id=message_id, edit=True)
+        return True
+    answer_callback(callback_id)
+    return True
+
+
 BOT_HELP_SECTIONS = (
     ("Статистика", (
         ("/help", "Показать все актуальные команды."),
@@ -15088,6 +16049,7 @@ BOT_HELP_SECTIONS = (
         ("/stats_wl_full", "Показать расширенную статистику обходов с ресурсами."),
         ("/stats_bl", "Открыть статистику обычных машин по группам."),
         ("/stats_proxy", "Показать статистику прокси (пинг, SLA, падения)."),
+        ("/payments [add|edit|del]", "Таблица оплат серверов."),
         ("/stats_off <машина|список>", "Исключить машины из статистики, SLA и downtime."),
         ("/stats_on <машина|список>", "Вернуть машины в статистику, SLA и downtime."),
         ("/statsrevoke <время|full>", "Скорректировать или сбросить downtime за сегодня."),
@@ -15197,6 +16159,8 @@ def bot_loop():
                         continue
                     if handle_bl_group_callback(callback):
                         continue
+                    if handle_payments_callback(callback):
+                        continue
                     handle_ip_limit_callback(callback)
                     continue
                 message = item.get("message") or {}
@@ -15212,6 +16176,7 @@ def bot_loop():
                     pop_pending_rename(chat_id, from_id)
                     pop_pending_bl_group(chat_id, from_id)
                     pop_pending_update_node_list(chat_id, from_id)
+                    pop_pending_payments(chat_id, from_id)
                     send_message("<b>Отменил.</b>")
                     continue
                 if chat_id == str(CHAT_ID) and from_id == ALLOWED_USER_ID and command == "/push_pause":
@@ -15238,7 +16203,16 @@ def bot_loop():
                     and command not in ("/cancel", "/ip")
                 ):
                     pop_pending_ip_note(chat_id, from_id)
+                if (
+                    chat_id == str(CHAT_ID)
+                    and from_id == ALLOWED_USER_ID
+                    and command.startswith("/")
+                    and command not in ("/cancel", "/payments")
+                ):
+                    pop_pending_payments(chat_id, from_id)
                 if chat_id == str(CHAT_ID) and from_id == ALLOWED_USER_ID and not command.startswith("/"):
+                    if handle_pending_payments(chat_id, from_id, text):
+                        continue
                     if handle_pending_ip_note(chat_id, from_id, text):
                         continue
                     if handle_pending_haproxy(chat_id, from_id, text):
@@ -15329,6 +16303,8 @@ def bot_loop():
                     handle_ip_enable(text, force=True)
                 elif chat_id == str(CHAT_ID) and from_id == ALLOWED_USER_ID and command in ("/stats_proxy", "/proxies"):
                     handle_proxies_command()
+                elif chat_id == str(CHAT_ID) and from_id == ALLOWED_USER_ID and command == "/payments":
+                    handle_payments_command(text, chat_id, from_id)
                 elif chat_id == str(CHAT_ID) and from_id == ALLOWED_USER_ID and command == "/down":
                     handle_test_alert(text, "down")
                 elif chat_id == str(CHAT_ID) and from_id == ALLOWED_USER_ID and command == "/up":
@@ -15385,6 +16361,7 @@ def main():
     load_update_state()
     load_remote_control_state()
     load_ip_note_state()
+    load_payments_state()
     load_ip_limit_state()
     if remote_commands_paused():
         with LOCK:
