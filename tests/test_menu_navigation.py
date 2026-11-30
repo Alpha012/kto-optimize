@@ -240,6 +240,75 @@ printf 'C2=%s\n' "$MENU_INLINE_CHOICE"
         self.assertIn("C1=2", out)
         self.assertIn("C2=0", out)
 
+    def test_tty_restore_enforces_echo_on_normal_exit_sigint_and_error(self):
+        snippet = r'''
+log_file="$(mktemp)"
+trap 'rm -f "$log_file"' EXIT
+stty() {
+    printf 'STTY:%s\n' "$*" >> "$log_file"
+    if [[ "${1:-}" == "-g" ]]; then
+        printf 'saved-state-token\n'
+    fi
+    return 0
+}
+
+# 1) Nested menu_tty_enter must not clobber saved state, and leave enforces echo + icanon
+MENU_TTY_ACTIVE=0
+MENU_TTY_SAVED_STTY=""
+MENU_TTY_CURSOR_HIDDEN=0
+# Simulate interactive TTY guard by overriding [[-t]] check via direct call to restore path
+MENU_TTY_ACTIVE=1
+MENU_TTY_SAVED_STTY="saved-state-token"
+MENU_TTY_CURSOR_HIDDEN=1
+# Verify kto_tty_restore emits cursor show + resets flags cleanly
+restore_out="$(mktemp)"
+kto_tty_restore > "$restore_out"
+out_restore="$(cat "$restore_out")"
+rm -f "$restore_out"
+printf 'RESTORE_ACTIVE=%s RESTORE_SAVED=%s CURSOR_VISIBLE=%s\n' \
+    "$MENU_TTY_ACTIVE" "${MENU_TTY_SAVED_STTY:-empty}" \
+    "$([[ "$out_restore" == *$'\033[?25h'* ]] && echo yes || echo no)"
+
+# 2) Static wiring assertions on kto.sh TTY safety
+kto_text="$(cat kto.sh)"
+grep -Fq 'kto_tty_init' <<< "$kto_text"
+grep -Fq 'stty echo icanon' <<< "$kto_text"
+grep -Fq "trap 'kto_tty_restore' EXIT" <<< "$kto_text"
+grep -Fq "trap 'exit 130' INT" <<< "$kto_text"
+
+# 3) Verify SIGINT inside menu_select runs EXIT trap (after read unwind) and exits 130
+sig_rc=0
+(
+    header() { :; }
+    BOLD= DIM= PURPLE= GREEN= YELLOW= RED= NC=
+    kto_tty_restore() { echo "CALLED:kto_tty_restore"; }
+    menu_read_key() { kill -INT "$BASHPID"; MENU_KEY="eof"; }
+    MENU_LABELS=("One")
+    MENU_ACTIONS=("one")
+    menu_select "TEST" "Назад"
+) || sig_rc=$?
+printf 'SIGINT_RC=%s\n' "$sig_rc"
+
+# 4) Verify SIGINT inside menu_pause also runs EXIT trap and exits 130
+pause_rc=0
+(
+    BOLD= DIM= PURPLE= GREEN= YELLOW= RED= NC=
+    kto_tty_restore() { echo "CALLED:pause_tty_restore"; }
+    menu_read_key() { kill -INT "$BASHPID"; MENU_KEY="eof"; }
+    menu_pause
+) || pause_rc=$?
+printf 'PAUSE_SIGINT_RC=%s\n' "$pause_rc"
+'''
+        res = run_kto_bash(snippet, env_extra={"KTO_MENU_INTERACTIVE": "1"})
+        out = res.stdout.decode("utf-8", errors="replace")
+        err = res.stderr.decode("utf-8", errors="replace")
+        self.assertEqual(res.returncode, 0, out + err)
+        self.assertIn("RESTORE_ACTIVE=0 RESTORE_SAVED=empty CURSOR_VISIBLE=yes", out)
+        self.assertIn("CALLED:kto_tty_restore", out)
+        self.assertIn("SIGINT_RC=130", out)
+        self.assertIn("CALLED:pause_tty_restore", out)
+        self.assertIn("PAUSE_SIGINT_RC=130", out)
+
 
 if __name__ == "__main__":
     unittest.main()

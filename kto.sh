@@ -7,7 +7,7 @@ IFS=$'\n\t'
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 KTO_RAW_BASE="${KTO_RAW_BASE:-https://raw.githubusercontent.com/Alpha012/kto-optimize/main}"
 SCRIPT_VERSION="1.4.8.8"
-SCRIPT_BUILD="v360"
+SCRIPT_BUILD="v361"
 NODE_PORT="${KTO_NODE_PORT:-1488}"
 PANEL_IP="${KTO_PANEL_IP:-64.188.91.72}"
 WARP_INSTALL_URL="${KTO_WARP_INSTALL_URL:-https://raw.githubusercontent.com/tagashi666/vps-warp/main/warp_install.sh}"
@@ -347,6 +347,7 @@ startup_storage_preflight() {
 
 on_error() {
     local rc=$?
+    kto_tty_restore 2>/dev/null || true
     echo -e "\n${RED}[ОШИБКА]${NC} Строка ${1:-?}: ${2:-unknown}" >&2
     echo -e "${DIM}Лог: ${LOG_FILE}${NC}" >&2
     exit "$rc"
@@ -406,8 +407,45 @@ MENU_KEY=""
 MENU_SELECTED_ACTION=""
 MENU_SELECTED_INDEX=0
 MENU_INLINE_CHOICE=""
+KTO_TTY_INITIAL_STTY=""
 MENU_TTY_SAVED_STTY=""
+MENU_TTY_ACTIVE=0
 MENU_TTY_CURSOR_HIDDEN=0
+
+kto_tty_restore() {
+    if [[ "${MENU_TTY_CURSOR_HIDDEN:-0}" == "1" ]]; then
+        printf '\033[?25h' 2>/dev/null || true
+        MENU_TTY_CURSOR_HIDDEN=0
+    fi
+    if [[ -t 0 ]]; then
+        if [[ -n "${MENU_TTY_SAVED_STTY:-}" ]]; then
+            stty "$MENU_TTY_SAVED_STTY" 2>/dev/null || true
+            MENU_TTY_SAVED_STTY=""
+        elif [[ -n "${KTO_TTY_INITIAL_STTY:-}" ]]; then
+            stty "$KTO_TTY_INITIAL_STTY" 2>/dev/null || true
+        fi
+        # Always enforce echo & canonical mode on interactive TTY:
+        # prevents Bash read -rsn1 unwind_protect from leaving -echo on SIGINT
+        # and self-heals terminals that entered kto already stuck in -echo.
+        stty echo icanon 2>/dev/null || true
+    elif [[ "${MENU_TTY_ACTIVE:-0}" == "1" ]] && { : </dev/tty; } 2>/dev/null; then
+        stty echo icanon </dev/tty 2>/dev/null || true
+    fi
+    MENU_TTY_SAVED_STTY=""
+    MENU_TTY_ACTIVE=0
+}
+
+kto_tty_init() {
+    if [[ -t 0 ]]; then
+        if [[ -z "${KTO_TTY_INITIAL_STTY:-}" ]]; then
+            KTO_TTY_INITIAL_STTY="$(stty -g 2>/dev/null || true)"
+        fi
+        trap 'kto_tty_restore' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        trap 'exit 129' HUP
+    fi
+}
 
 menu_is_interactive() {
     if [[ "${KTO_MENU_INTERACTIVE:-}" == "1" ]]; then
@@ -420,10 +458,11 @@ menu_is_interactive() {
 }
 
 menu_tty_enter() {
-    MENU_TTY_SAVED_STTY=""
-    MENU_TTY_CURSOR_HIDDEN=0
     if [[ -t 0 ]]; then
-        MENU_TTY_SAVED_STTY="$(stty -g 2>/dev/null || true)"
+        if [[ "${MENU_TTY_ACTIVE:-0}" != "1" ]]; then
+            MENU_TTY_SAVED_STTY="$(stty -g 2>/dev/null || true)"
+            MENU_TTY_ACTIVE=1
+        fi
         stty -echo 2>/dev/null || true
     fi
     if [[ -t 1 ]]; then
@@ -433,14 +472,7 @@ menu_tty_enter() {
 }
 
 menu_tty_leave() {
-    if [[ "${MENU_TTY_CURSOR_HIDDEN:-0}" == "1" ]]; then
-        printf '\033[?25h'
-        MENU_TTY_CURSOR_HIDDEN=0
-    fi
-    if [[ -n "${MENU_TTY_SAVED_STTY:-}" ]]; then
-        stty "$MENU_TTY_SAVED_STTY" 2>/dev/null || true
-        MENU_TTY_SAVED_STTY=""
-    fi
+    kto_tty_restore
 }
 
 menu_read_key() {
@@ -492,24 +524,42 @@ menu_read_key() {
 
 menu_pause() {
     local prompt="${1:-Нажмите любую клавишу, чтобы вернуться...}"
+    local prev_exit_trap="" prev_int_trap="" prev_term_trap="" prev_hup_trap=""
     if ! menu_is_interactive; then
         return 0
     fi
+    prev_exit_trap="$(trap -p EXIT 2>/dev/null || true)"
+    prev_int_trap="$(trap -p INT 2>/dev/null || true)"
+    prev_term_trap="$(trap -p TERM 2>/dev/null || true)"
+    prev_hup_trap="$(trap -p HUP 2>/dev/null || true)"
+    trap 'kto_tty_restore' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
     echo
     echo -ne "${PURPLE}>${NC} ${DIM}${prompt}${NC} "
     menu_read_key
+    menu_tty_leave
+    if [[ -n "$prev_int_trap" ]]; then eval "$prev_int_trap"; else trap - INT; fi
+    if [[ -n "$prev_term_trap" ]]; then eval "$prev_term_trap"; else trap - TERM; fi
+    if [[ -n "$prev_hup_trap" ]]; then eval "$prev_hup_trap"; else trap - HUP; fi
+    if [[ -n "$prev_exit_trap" ]]; then eval "$prev_exit_trap"; else trap - EXIT; fi
     echo
 }
 
 menu_read_inline_choice() {
     local valid_digits="$1"
-    local d="" prev_int_trap="" prev_term_trap=""
+    local d="" prev_exit_trap="" prev_int_trap="" prev_term_trap="" prev_hup_trap=""
     MENU_INLINE_CHOICE=""
     if menu_is_interactive; then
+        prev_exit_trap="$(trap -p EXIT 2>/dev/null || true)"
         prev_int_trap="$(trap -p INT 2>/dev/null || true)"
         prev_term_trap="$(trap -p TERM 2>/dev/null || true)"
-        trap 'menu_tty_leave; exit 130' INT
-        trap 'menu_tty_leave; exit 143' TERM
+        prev_hup_trap="$(trap -p HUP 2>/dev/null || true)"
+        trap 'kto_tty_restore' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        trap 'exit 129' HUP
         menu_tty_enter
         while true; do
             menu_read_key
@@ -527,17 +577,11 @@ menu_read_inline_choice() {
                     ;;
             esac
         done
-        if [[ -n "$prev_int_trap" ]]; then
-            eval "$prev_int_trap"
-        else
-            trap - INT
-        fi
-        if [[ -n "$prev_term_trap" ]]; then
-            eval "$prev_term_trap"
-        else
-            trap - TERM
-        fi
         menu_tty_leave
+        if [[ -n "$prev_int_trap" ]]; then eval "$prev_int_trap"; else trap - INT; fi
+        if [[ -n "$prev_term_trap" ]]; then eval "$prev_term_trap"; else trap - TERM; fi
+        if [[ -n "$prev_hup_trap" ]]; then eval "$prev_hup_trap"; else trap - HUP; fi
+        if [[ -n "$prev_exit_trap" ]]; then eval "$prev_exit_trap"; else trap - EXIT; fi
         echo "$MENU_INLINE_CHOICE"
     else
         if ! read -r MENU_INLINE_CHOICE; then
@@ -618,7 +662,7 @@ menu_select() {
     local count="${#MENU_LABELS[@]}"
     local total="$count"
     local cursor="$initial_cursor"
-    local choice="" digit=0 prev_int_trap="" prev_term_trap=""
+    local choice="" digit=0 prev_exit_trap="" prev_int_trap="" prev_term_trap="" prev_hup_trap=""
 
     MENU_SELECTED_ACTION=""
     MENU_SELECTED_INDEX=0
@@ -654,10 +698,14 @@ menu_select() {
         return 0
     fi
 
+    prev_exit_trap="$(trap -p EXIT 2>/dev/null || true)"
     prev_int_trap="$(trap -p INT 2>/dev/null || true)"
     prev_term_trap="$(trap -p TERM 2>/dev/null || true)"
-    trap 'menu_tty_leave; exit 130' INT
-    trap 'menu_tty_leave; exit 143' TERM
+    prev_hup_trap="$(trap -p HUP 2>/dev/null || true)"
+    trap 'kto_tty_restore' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
 
     menu_tty_enter
     menu_render "$title" "$back_label" "$header_text" "$cursor" 1 1
@@ -711,6 +759,7 @@ menu_select() {
         esac
     done
 
+    menu_tty_leave
     if [[ -n "$prev_int_trap" ]]; then
         eval "$prev_int_trap"
     else
@@ -721,7 +770,16 @@ menu_select() {
     else
         trap - TERM
     fi
-    menu_tty_leave
+    if [[ -n "$prev_hup_trap" ]]; then
+        eval "$prev_hup_trap"
+    else
+        trap - HUP
+    fi
+    if [[ -n "$prev_exit_trap" ]]; then
+        eval "$prev_exit_trap"
+    else
+        trap - EXIT
+    fi
 }
 
 stage() { echo -e "${PURPLE}[..]${NC} $*"; }
@@ -2061,7 +2119,8 @@ ask_secret_value() {
         else
             printf '%s: ' "$prompt" >&2
         fi
-        read -r -s value
+        read -r -s value || { kto_tty_restore; return 1; }
+        [[ -t 0 ]] && stty echo icanon 2>/dev/null || true
         value="${value%$'\r'}"
         printf '\n' >&2
         if [[ -n "$value" ]]; then
@@ -2752,7 +2811,7 @@ run_multi_ip_cpu_monitor() {
     saved_hup="$(trap -p HUP || true)"
     saved_exit="$(trap -p EXIT || true)"
     trap 'monitor_stop=1' INT TERM HUP
-    trap 'printf "\033[0m\033[?25h\033[?1049l"' EXIT
+    trap 'printf "\033[0m\033[?25h\033[?1049l"; kto_tty_restore' EXIT
 
     printf '\033[?1049h\033[2J\033[H\033[?25l'
     printf '%bСобираю первую сетевую и CPU-выборку...%b' "$purple" "$reset"
@@ -3020,6 +3079,7 @@ run_multi_ip_cpu_monitor() {
     done
 
     printf '\033[0m\033[?25h\033[?1049l'
+    kto_tty_restore
     if [[ -n "$saved_int" ]]; then eval "$saved_int"; else trap - INT; fi
     if [[ -n "$saved_term" ]]; then eval "$saved_term"; else trap - TERM; fi
     if [[ -n "$saved_hup" ]]; then eval "$saved_hup"; else trap - HUP; fi
@@ -5994,7 +6054,7 @@ ensure_haproxy_firewall_guard() {
     [[ -n "$listener_ports" ]] || return 0
 
     if "${SUDO[@]}" test -x "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null &&
-        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v360"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
+        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v361"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
         manager_current=1
     fi
     if "${SUDO[@]}" test -s "$HAPROXY_FIREWALL_UNIT" 2>/dev/null &&
@@ -6007,7 +6067,7 @@ ensure_haproxy_firewall_guard() {
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-KTO_HAPROXY_FIREWALL_BUILD="v360"
+KTO_HAPROXY_FIREWALL_BUILD="v361"
 CONFIG="${KTO_HAPROXY_CONFIG:-/etc/haproxy/haproxy.cfg}"
 
 command -v ufw >/dev/null 2>&1 || exit 0
@@ -15762,7 +15822,8 @@ stats_collector_proxy_configure() {
     echo -e "${DIM}Оставь пустым, чтобы сохранить текущее значение (или '-' чтобы сбросить на бота/чат коллектора).${NC}"
     echo
     printf 'Telegram Bot Token для прокси [%s]: ' "$([[ -n "$cur_bot" ]] && echo 'задан, Enter оставить' || echo 'бот коллектора')"
-    read -r -s new_bot
+    read -r -s new_bot || { kto_tty_restore; return 1; }
+    [[ -t 0 ]] && stty echo icanon 2>/dev/null || true
     new_bot="${new_bot%$'\r'}"
     printf '\n'
     if [[ "$new_bot" == "-" ]]; then
@@ -16870,6 +16931,7 @@ panel_collector_menu() {
 }
 
 main() {
+    kto_tty_init
     # Explicit access/cleanup actions must not run storage repair or mode migrations first.
     case "${1:-}" in
         torrent-guard|torrent-blocker)
