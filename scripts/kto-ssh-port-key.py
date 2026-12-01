@@ -23,7 +23,7 @@ import tempfile
 import time
 
 
-SSH_PORT_KEY_BUILD = "v364"
+SSH_PORT_KEY_BUILD = "v365"
 
 SSHD_CONFIG = Path("/etc/ssh/sshd_config")
 SSHD_CONFIG_D = Path("/etc/ssh/sshd_config.d")
@@ -129,6 +129,91 @@ def listening_tcp_ports(runner: Runner) -> set[int]:
             if maybe_port.isdigit():
                 ports.add(int(maybe_port))
     return ports
+
+
+def _is_orphan_sshd_listener_pid(pid: int) -> bool:
+    """Confirm pid is an sshd listener (not a user pts session or another daemon)."""
+    if pid <= 1 or pid == os.getpid():
+        return False
+    cmdline_path = Path(f"/proc/{pid}/cmdline")
+    if not cmdline_path.is_file():
+        return True  # Non-Linux / mocked unit test runner
+    with contextlib.suppress(OSError):
+        raw = cmdline_path.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+        if not raw:
+            return False
+        low = raw.lower()
+        if "@pts/" in low or "@notty" in low:
+            return False
+        return "sshd" in low
+    return False
+
+
+def find_listening_sshd_pids(runner: Runner, ports: set[int]) -> list[int]:
+    """Find PIDs of sshd processes currently holding LISTEN TCP sockets on any of the given ports."""
+    if not ports or not shutil.which("ss"):
+        return []
+    out = runner.run(["ss", "-H", "-ltnp"], check=False).stdout
+    pids: set[int] = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        addr = parts[3]
+        if ":" not in addr:
+            continue
+        maybe_port = addr.rsplit(":", 1)[1]
+        if not maybe_port.isdigit() or int(maybe_port) not in ports:
+            continue
+        for match in re.finditer(r'"sshd",pid=(\d+)', line):
+            pid = int(match.group(1))
+            if _is_orphan_sshd_listener_pid(pid):
+                pids.add(pid)
+    return sorted(pids)
+
+
+def _send_signal(pid: int, sig: int) -> bool:
+    try:
+        os.kill(pid, sig)
+        return True
+    except OSError:
+        return False
+
+
+def reap_orphan_sshd_listeners(runner: Runner, ports: set[int]) -> list[int]:
+    """Terminate leftover sshd listener processes still holding SSH port(s) after systemctl stop.
+
+    Only LISTEN-socket sshd daemon PIDs are targeted; active SSH sessions live in separate child
+    processes without LISTEN sockets and remain uninterrupted.
+    """
+    initial = find_listening_sshd_pids(runner, ports)
+    if not initial:
+        return []
+    reaped: list[int] = []
+    for pid in initial:
+        if _send_signal(pid, signal.SIGTERM):
+            reaped.append(pid)
+    for _ in range(14):
+        if not find_listening_sshd_pids(runner, ports):
+            return reaped
+        time.sleep(0.15)
+    remaining = find_listening_sshd_pids(runner, ports)
+    if remaining and hasattr(signal, "SIGKILL"):
+        for pid in remaining:
+            if _send_signal(pid, signal.SIGKILL) and pid not in reaped:
+                reaped.append(pid)
+        for _ in range(8):
+            if not find_listening_sshd_pids(runner, ports):
+                break
+            time.sleep(0.15)
+    return reaped
+
+
+def collect_ssh_journal_tail(runner: Runner, service: str, lines: int = 12) -> str:
+    if not shutil.which("journalctl"):
+        return ""
+    res = runner.run(["journalctl", "-u", service, "-n", str(lines), "--no-pager"], check=False, timeout=15)
+    return (res.stdout or "").strip()
 
 
 def choose_random_free_port(
@@ -790,6 +875,8 @@ def configure_ssh_port_key(
 
         socket_was_enabled = runner.run(["systemctl", "is-enabled", "--quiet", "ssh.socket"], check=False).returncode == 0
         socket_was_active = runner.run(["systemctl", "is-active", "--quiet", "ssh.socket"], check=False).returncode == 0
+        socket_was_failed = runner.run(["systemctl", "is-failed", "--quiet", "ssh.socket"], check=False).returncode == 0
+        reaped_pids: list[int] = []
 
         if orig_main is not None:
             atomic_write(backup_dir / "sshd_config", orig_main)
@@ -897,12 +984,25 @@ def configure_ssh_port_key(
             print(f"[5/6] Открываю порт {new_port}/tcp в UFW и перезапускаю {service}...", flush=True)
             ufw_added = ufw_open_port(runner, new_port)
 
-            # Disable ssh.socket (Ubuntu 24.04) so systemd socket does not keep port 22 bound.
-            if socket_was_enabled or socket_was_active:
+            # Disable ssh.socket (Ubuntu 24.04) and stop service cleanly before checking for orphan sshd listeners.
+            if socket_was_enabled or socket_was_active or socket_was_failed:
                 runner.run(["systemctl", "disable", "--now", "ssh.socket"], check=False)
+                runner.run(["systemctl", "reset-failed", "ssh.socket"], check=False)
+            runner.run(["systemctl", "stop", service], check=False)
+            reaped_pids = reap_orphan_sshd_listeners(runner, {old_port, new_port})
+            if reaped_pids:
+                pids_str = ", ".join(str(p) for p in reaped_pids)
+                print(f"  [!] Остановлен зависший sshd listener (PID {pids_str}), мешавший bind на порт", flush=True)
             runner.run(["systemctl", "reset-failed", service], check=False)
             runner.run(["systemctl", "enable", service], check=False)
-            runner.run(["systemctl", "restart", service])
+            restart_res = runner.run(["systemctl", "restart", service], check=False)
+            if restart_res.returncode != 0:
+                detail = (restart_res.stderr or restart_res.stdout).strip()
+                journal = collect_ssh_journal_tail(runner, service)
+                msg = f"Ошибка systemctl restart {service}: {detail}"
+                if journal:
+                    msg += f"\n--- journalctl -u {service} ---\n{journal}"
+                raise SshPortKeyError(msg)
 
             listening = False
             for _ in range(20):
@@ -965,10 +1065,14 @@ def configure_ssh_port_key(
                 with contextlib.suppress(OSError):
                     atomic_write(PASSWORD_MARKER, orig_pw_marker, 0o600)
             with contextlib.suppress(SshPortKeyError, OSError):
+                reap_orphan_sshd_listeners(runner, {old_port, new_port})
                 if socket_was_enabled:
                     runner.run(["systemctl", "enable", "ssh.socket"], check=False)
                 if socket_was_active:
-                    runner.run(["systemctl", "start", "ssh.socket"], check=False)
+                    sock_res = runner.run(["systemctl", "start", "ssh.socket"], check=False)
+                    if sock_res.returncode != 0:
+                        runner.run(["systemctl", "disable", "--now", "ssh.socket"], check=False)
+                runner.run(["systemctl", "reset-failed", service], check=False)
                 runner.run(["systemctl", "restart", service], check=False)
                 if ufw_added and new_port != old_port:
                     ufw_close_port(runner, new_port)
@@ -1007,6 +1111,8 @@ def configure_ssh_port_key(
             "вход по паролю отключён для всех пользователей (PasswordAuthentication no, PermitRootLogin prohibit-password)",
             f"единый ключ добавлен для: {users_label}",
         ]
+        if reaped_pids:
+            summary.append(f"остановлен зависший sshd listener (PID {', '.join(str(p) for p in reaped_pids)})")
         if unwrapped:
             summary.append(f"убрано cloud-init заглушек из ключей: {unwrapped}")
         for item in summary:

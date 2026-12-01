@@ -38,8 +38,10 @@ class FakeRunner:
         self.shadow = ["root", "!$y$locked", "20100", "0", "99999", "7", "", "", ""]
         self.socket_enabled = True
         self.socket_active = True
+        self.socket_failed = False
         self.ssh_active = True
         self.active_ports = {22, 443}
+        self.orphan_sshd_pids: dict[int, set[int]] = {}
         self.fail_syntax = False
         self.fail_listen = False
         self.ufw_active = True
@@ -121,21 +123,44 @@ class FakeRunner:
                 if unit == "ssh.service":
                     return proc(rc=0 if self.ssh_active else 3)
                 return proc(rc=3)
+            if action == "is-failed":
+                return proc(rc=0 if (unit == "ssh.socket" and self.socket_failed) else 1)
             if action == "cat":
                 return proc(rc=0 if unit == "ssh.service" else 1)
             if action == "disable" and unit == "ssh.socket":
                 self.socket_enabled = False
                 self.socket_active = False
                 return proc()
+            if action == "reset-failed" and unit == "ssh.socket":
+                self.socket_failed = False
+                return proc()
+            if action == "stop" and unit == "ssh.service":
+                self.ssh_active = False
+                return proc()
             if action == "restart" and unit == "ssh.service":
+                m = re.search(r"^Port\s+(\d+)$", self.managed.read_text(encoding="utf-8"), re.MULTILINE) if self.managed.exists() else None
+                target_port = int(m.group(1)) if m else 22
+                if any(target_port in ports for ports in self.orphan_sshd_pids.values()):
+                    self.ssh_active = False
+                    if check:
+                        raise spk.SshPortKeyError("Address already in use")
+                    return proc(rc=1, stderr="Job for ssh.service failed because the control process exited with error code.")
                 self.ssh_active = True
                 if not self.fail_listen:
-                    m = re.search(r"^Port\s+(\d+)$", self.managed.read_text(encoding="utf-8"), re.MULTILINE) if self.managed.exists() else None
                     if m:
-                        self.active_ports = {443, int(m.group(1))}
+                        self.active_ports = {443, target_port}
                 return proc()
             return proc()
+        if cmd == "journalctl":
+            return proc("sshd[999]: error: Bind to port 22 on 0.0.0.0 failed: Address already in use.\n")
         if cmd == "ss":
+            if "-ltnp" in args:
+                lines = []
+                for pid, ports in sorted(self.orphan_sshd_pids.items()):
+                    for p in sorted(ports):
+                        lines.append(f'LISTEN 0 4096 0.0.0.0:{p} 0.0.0.0:* users:(("sshd",pid={pid},fd=3))')
+                        lines.append(f'LISTEN 0 4096 [::]:{p} [::]:* users:(("sshd",pid={pid},fd=4))')
+                return proc("\n".join(lines) + ("\n" if lines else ""))
             return proc("\n".join(f"LISTEN 0 128 0.0.0.0:{p} 0.0.0.0:*" for p in sorted(self.active_ports)) + "\n")
         if cmd == "ufw":
             if args[1] == "status":
@@ -385,6 +410,35 @@ class TransactionSshPortKeyTests(unittest.TestCase):
         self.assertFalse(deploy_keys.exists())
         self.assertFalse(deploy_ssh.exists())
 
+    def test_reaps_orphan_sshd_listener_holding_port_22_and_clears_failed_socket(self):
+        self.runner.socket_enabled = True
+        self.runner.socket_active = False
+        self.runner.socket_failed = True
+        self.runner.orphan_sshd_pids = {1694411: {22}}
+        signaled: list[tuple[int, int]] = []
+
+        def fake_send_signal(pid: int, sig: int) -> bool:
+            signaled.append((pid, sig))
+            self.runner.orphan_sshd_pids.pop(pid, None)
+            return True
+
+        with mock.patch.object(spk, "_send_signal", side_effect=fake_send_signal):
+            info = spk.configure_ssh_port_key(
+                self.runner,
+                base_key=BASE_KEY,
+                connection="37.9.15.198 43774 185.100.10.20 22",
+                keep_port=True,
+                all_users=True,
+            )
+
+        self.assertEqual(info["new_port"], 22)
+        self.assertEqual(len(signaled), 1)
+        self.assertEqual(signaled[0][0], 1694411)
+        self.assertFalse(self.runner.socket_enabled)
+        self.assertFalse(self.runner.socket_failed)
+        self.assertTrue(self.runner.ssh_active)
+        self.assertTrue(any("1694411" in item for item in info["summary"]))
+
     def test_failed_listener_rolls_back_everything(self):
         orig_main = self.sshd_config.read_bytes()
         orig_extra = self.extra.read_bytes()
@@ -407,8 +461,8 @@ class TransactionSshPortKeyTests(unittest.TestCase):
 
 class KtoIntegrationSshPortKeyTests(unittest.TestCase):
     def test_menu_cli_wrapper_and_build_sync(self):
-        self.assertIn('SCRIPT_BUILD="v364"', KTO)
-        self.assertEqual(spk.SSH_PORT_KEY_BUILD, "v364")
+        self.assertIn('SCRIPT_BUILD="v365"', KTO)
+        self.assertEqual(spk.SSH_PORT_KEY_BUILD, "v365")
         self.assertIn(f'KTO_ROOT_BASE_PUBLIC_KEY="{BASE_KEY}"', KTO)
         self.assertNotIn("Generated-by-Nova", KTO)
         main_body = function_body(KTO, "main")

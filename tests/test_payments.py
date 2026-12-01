@@ -299,8 +299,8 @@ class PaymentsTests(unittest.TestCase):
         self.assertIn("handle_pending_payments", inspect.getsource(collector.bot_loop))
         self.assertIn("handle_payments_callback", inspect.getsource(collector.bot_loop))
         self.assertIn("pop_pending_payments", inspect.getsource(collector.bot_loop))
-        self.assertEqual(collector.COLLECTOR_BUILD, "v364")
-        self.assertIn('SCRIPT_BUILD="v364"', KTO)
+        self.assertEqual(collector.COLLECTOR_BUILD, "v365")
+        self.assertIn('SCRIPT_BUILD="v365"', KTO)
 
 
 if __name__ == "__main__":
