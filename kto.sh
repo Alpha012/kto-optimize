@@ -7,7 +7,7 @@ IFS=$'\n\t'
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 KTO_RAW_BASE="${KTO_RAW_BASE:-https://raw.githubusercontent.com/Alpha012/kto-optimize/main}"
 SCRIPT_VERSION="1.4.8.8"
-SCRIPT_BUILD="v365"
+SCRIPT_BUILD="v366"
 NODE_PORT="${KTO_NODE_PORT:-1488}"
 PANEL_IP="${KTO_PANEL_IP:-64.188.91.72}"
 WARP_INSTALL_URL="${KTO_WARP_INSTALL_URL:-https://raw.githubusercontent.com/tagashi666/vps-warp/main/warp_install.sh}"
@@ -5087,20 +5087,24 @@ EOF
     fi
     submenu_id="$(awk '
         /^submenu / && /gnulinux-advanced/ {
-            line = $0
-            sub(/^.*--id[[:space:]]+\047/, "", line)
-            sub(/\047.*$/, "", line)
-            print line
-            exit
+            if (match($0, /(--id|\$menuentry_id_option)[[:space:]]+\047[^\047]+\047/)) {
+                s = substr($0, RSTART, RLENGTH)
+                sub(/^[^\047]*\047/, "", s)
+                sub(/\047$/, "", s)
+                print s
+                exit
+            }
         }
     ' /boot/grub/grub.cfg 2>/dev/null || true)"
     entry_id="$(awk -v version="$version" '
         /^[[:space:]]*menuentry / && index($0, version) && $0 !~ /recovery mode/ {
-            line = $0
-            sub(/^.*--id[[:space:]]+\047/, "", line)
-            sub(/\047.*$/, "", line)
-            print line
-            exit
+            if (match($0, /(--id|\$menuentry_id_option)[[:space:]]+\047[^\047]+\047/)) {
+                s = substr($0, RSTART, RLENGTH)
+                sub(/^[^\047]*\047/, "", s)
+                sub(/\047$/, "", s)
+                print s
+                exit
+            }
         }
     ' /boot/grub/grub.cfg 2>/dev/null || true)"
     if [[ -z "$entry_id" ]]; then
@@ -6060,7 +6064,7 @@ ensure_haproxy_firewall_guard() {
     [[ -n "$listener_ports" ]] || return 0
 
     if "${SUDO[@]}" test -x "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null &&
-        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v365"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
+        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v366"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
         manager_current=1
     fi
     if "${SUDO[@]}" test -s "$HAPROXY_FIREWALL_UNIT" 2>/dev/null &&
@@ -6073,7 +6077,7 @@ ensure_haproxy_firewall_guard() {
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-KTO_HAPROXY_FIREWALL_BUILD="v365"
+KTO_HAPROXY_FIREWALL_BUILD="v366"
 CONFIG="${KTO_HAPROXY_CONFIG:-/etc/haproxy/haproxy.cfg}"
 
 command -v ufw >/dev/null 2>&1 || exit 0

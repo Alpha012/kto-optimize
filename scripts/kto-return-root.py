@@ -25,7 +25,7 @@ import tempfile
 import time
 
 
-RETURN_ROOT_BUILD = "v365"
+RETURN_ROOT_BUILD = "v366"
 
 SSHD_CONFIG = Path("/etc/ssh/sshd_config")
 SSHD_CONFIG_D = Path("/etc/ssh/sshd_config.d")

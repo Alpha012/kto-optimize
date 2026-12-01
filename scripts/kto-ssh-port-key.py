@@ -23,7 +23,7 @@ import tempfile
 import time
 
 
-SSH_PORT_KEY_BUILD = "v365"
+SSH_PORT_KEY_BUILD = "v366"
 
 SSHD_CONFIG = Path("/etc/ssh/sshd_config")
 SSHD_CONFIG_D = Path("/etc/ssh/sshd_config.d")

@@ -41,11 +41,11 @@ def run_kto_bash(snippet: str, *, timeout: int = 30) -> subprocess.CompletedProc
 
 
 class CleanupFixesTests(unittest.TestCase):
-    def test_version_pinned_and_build_v365_synced(self):
+    def test_version_pinned_and_build_v366_synced(self):
         self.assertIn('SCRIPT_VERSION="1.4.8.8"', KTO)
         self.assertNotIn("1.4.8.10", KTO)
-        self.assertIn('SCRIPT_BUILD="v365"', KTO)
-        self.assertIn('KTO_HAPROXY_FIREWALL_BUILD="v365"', KTO)
+        self.assertIn('SCRIPT_BUILD="v366"', KTO)
+        self.assertIn('KTO_HAPROXY_FIREWALL_BUILD="v366"', KTO)
         self.assertNotIn("v349", KTO)
         self.assertNotIn("v360", KTO)
 
@@ -384,6 +384,46 @@ EOF
 : > "$curl_log"
 stats_collector_status >/dev/null
 grep -Fq ' -k ' "$curl_log"
+'''
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    @unittest.skipUnless(BASH, "bash is unavailable")
+    def test_select_xanmod_grub_entry_parses_menuentry_id_option_and_dash_id(self):
+        self.assertIn(r'(--id|\$menuentry_id_option)[[:space:]]+\047[^\047]+\047', KTO)
+        res = run_kto_bash(
+            r'''
+cfg=$(mktemp)
+trap 'rm -f "$cfg"' EXIT
+cat > "$cfg" <<'EOF'
+submenu 'Advanced options for Ubuntu' $menuentry_id_option 'gnulinux-advanced-abc123' {
+	menuentry 'Ubuntu, with Linux 7.3.7-x64v3-xanmod1' --class ubuntu $menuentry_id_option 'gnulinux-7.3.7-x64v3-xanmod1-advanced-abc123' {
+	menuentry 'Ubuntu, with Linux 7.3.7-x64v3-xanmod1 (recovery mode)' --class ubuntu $menuentry_id_option 'gnulinux-7.3.7-x64v3-xanmod1-recovery-abc123' {
+EOF
+sub=$(awk '
+    /^submenu / && /gnulinux-advanced/ {
+        if (match($0, /(--id|\$menuentry_id_option)[[:space:]]+\047[^\047]+\047/)) {
+            s = substr($0, RSTART, RLENGTH)
+            sub(/^[^\047]*\047/, "", s)
+            sub(/\047$/, "", s)
+            print s
+            exit
+        }
+    }
+' "$cfg")
+ent=$(awk -v version="7.3.7-x64v3-xanmod1" '
+    /^[[:space:]]*menuentry / && index($0, version) && $0 !~ /recovery mode/ {
+        if (match($0, /(--id|\$menuentry_id_option)[[:space:]]+\047[^\047]+\047/)) {
+            s = substr($0, RSTART, RLENGTH)
+            sub(/^[^\047]*\047/, "", s)
+            sub(/\047$/, "", s)
+            print s
+            exit
+        }
+    }
+' "$cfg")
+[[ "$sub" == "gnulinux-advanced-abc123" ]]
+[[ "$ent" == "gnulinux-7.3.7-x64v3-xanmod1-advanced-abc123" ]]
 '''
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
