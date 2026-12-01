@@ -461,8 +461,8 @@ class TransactionSshPortKeyTests(unittest.TestCase):
 
 class KtoIntegrationSshPortKeyTests(unittest.TestCase):
     def test_menu_cli_wrapper_and_build_sync(self):
-        self.assertIn('SCRIPT_BUILD="v367"', KTO)
-        self.assertEqual(spk.SSH_PORT_KEY_BUILD, "v367")
+        self.assertIn('SCRIPT_BUILD="v368"', KTO)
+        self.assertEqual(spk.SSH_PORT_KEY_BUILD, "v368")
         self.assertIn(f'KTO_ROOT_BASE_PUBLIC_KEY="{BASE_KEY}"', KTO)
         self.assertNotIn("Generated-by-Nova", KTO)
         main_body = function_body(KTO, "main")

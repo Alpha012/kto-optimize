@@ -4,10 +4,11 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-ADDITIONAL_IP_BUILD="v367"
+ADDITIONAL_IP_BUILD="v368"
 MANAGED_NETPLAN_FILE="${KTO_ADDITIONAL_IP_NETPLAN_FILE:-/etc/netplan/90-kto-extra-nics.yaml}"
 LEGACY_ALIAS_NETPLAN_FILE="${KTO_ADDITIONAL_IP_LEGACY_NETPLAN_FILE:-/etc/netplan/90-kto-extra-ips.yaml}"
 MANAGED_SYSCTL_FILE="${KTO_ADDITIONAL_IP_SYSCTL_FILE:-/etc/sysctl.d/99-z-kto-multiwan.conf}"
+MANAGED_STATIC_IP_FILE="${KTO_ADDITIONAL_IP_STATIC_FILE:-/etc/kto-additional-ips-static.conf}"
 MANAGED_ROUTE_STATE_FILE="${KTO_ADDITIONAL_IP_ROUTE_STATE_FILE:-/etc/kto-additional-ip-routes.conf}"
 MANAGED_ROUTE_SCRIPT="${KTO_ADDITIONAL_IP_ROUTE_SCRIPT:-/usr/local/sbin/kto-additional-ip-routes}"
 MANAGED_ROUTE_UNIT_FILE="${KTO_ADDITIONAL_IP_ROUTE_UNIT_FILE:-/etc/systemd/system/kto-additional-ip-routes.service}"
@@ -44,7 +45,7 @@ require_root() {
 
 require_commands() {
     local command_name missing=()
-    for command_name in curl python3 ip netplan sysctl systemctl; do
+    for command_name in curl python3 ip sysctl systemctl; do
         command -v "$command_name" >/dev/null 2>&1 || missing+=("$command_name")
     done
     if (( ${#missing[@]} > 0 )); then
@@ -216,6 +217,10 @@ restore_managed_netplan() {
 apply_managed_netplan() {
     local candidate="$1" expected_interface="$2" expected_ip="$3"
     local backup_file had_previous=0
+    if ! command -v netplan >/dev/null 2>&1; then
+        fail "Не найдена команда netplan (нужна для настройки OpenStack DHCP-портов)."
+        return 1
+    fi
     backup_file="$(mktemp)"
 
     mkdir -p "$(dirname "$MANAGED_NETPLAN_FILE")"
@@ -300,12 +305,115 @@ network_for_cidr() {
     python3 -c 'import ipaddress,sys; print(ipaddress.ip_interface(sys.argv[1]).network)' "$cidr"
 }
 
+validate_usable_ipv4() {
+    local ip="$1" octet
+    local -a octets=()
+    [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    IFS=. read -r -a octets <<< "$ip"
+    for octet in "${octets[@]}"; do
+        (( 10#$octet >= 0 && 10#$octet <= 255 )) || return 1
+    done
+    (( 10#${octets[0]} == 0 || 10#${octets[0]} == 127 || 10#${octets[0]} >= 224 )) && return 1
+    if (( 10#${octets[0]} == 169 && 10#${octets[1]} == 254 )); then
+        return 1
+    fi
+    return 0
+}
+
+static_ip_saved_gateway() {
+    local wanted_interface="$1" wanted_ip="$2"
+    [[ -r "$MANAGED_STATIC_IP_FILE" ]] || return 0
+    awk -F '|' -v iface="$wanted_interface" -v ip="$wanted_ip" '
+        $1 == iface {
+            split($2, parts, "/")
+            if (parts[1] == ip && $3 != "") {
+                print $3
+                exit
+            }
+        }
+    ' "$MANAGED_STATIC_IP_FILE" 2>/dev/null || true
+}
+
+interface_network_for_ip() {
+    local interface="$1" ip_cidr="$2" connected=""
+    if [[ "$ip_cidr" != */32 ]]; then
+        network_for_cidr "$ip_cidr"
+        return $?
+    fi
+    connected="$(ip -4 -o address show dev "$interface" scope global 2>/dev/null |
+        awk '$4 !~ /\/32$/ {print $4}' || true)"
+    if [[ -n "$connected" ]]; then
+        python3 - "$ip_cidr" "$connected" <<'PY' 2>> "$LOG_FILE" && return 0
+import ipaddress, sys
+
+target = ipaddress.ip_interface(sys.argv[1]).ip
+for token in sys.argv[2].split():
+    try:
+        net = ipaddress.ip_interface(token).network
+    except ValueError:
+        continue
+    if net.prefixlen < 32 and target in net:
+        print(net)
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+    fi
+    network_for_cidr "$ip_cidr"
+}
+
 is_candidate_interface() {
     local interface="${1%%@*}"
     case "$interface" in
-        lo|docker*|veth*|br-*|virbr*|podman*|cni*|flannel*|tailscale*|wg*|tun*|tap*|zt*) return 1 ;;
+        lo|docker*|veth*|br-*|virbr*|podman*|cni*|flannel*|tailscale*|wg*|warp*|tun*|tap*|zt*) return 1 ;;
         *) return 0 ;;
     esac
+}
+
+ensure_static_additional_ips_present() {
+    local s_iface s_cidr s_gw s_ip
+    [[ -r "$MANAGED_STATIC_IP_FILE" ]] || return 0
+    while IFS='|' read -r s_iface s_cidr s_gw; do
+        [[ -n "$s_iface" && -n "$s_cidr" ]] || continue
+        [[ "$s_iface" == \#* ]] && continue
+        s_ip="${s_cidr%%/*}"
+        validate_usable_ipv4 "$s_ip" || continue
+        ip link show dev "$s_iface" >/dev/null 2>&1 || continue
+        if ! ip -4 -o address show dev "$s_iface" scope global 2>/dev/null |
+            awk '{split($4, value, "/"); print value[1]}' | grep -Fqx "$s_ip"; then
+            ip -4 address replace "${s_ip}/32" dev "$s_iface" noprefixroute >> "$LOG_FILE" 2>&1 ||
+                ip -4 address add "${s_ip}/32" dev "$s_iface" noprefixroute >> "$LOG_FILE" 2>&1 ||
+                ip -4 address add "${s_ip}/32" dev "$s_iface" >> "$LOG_FILE" 2>&1 || true
+        fi
+    done < "$MANAGED_STATIC_IP_FILE"
+}
+
+save_static_additional_ip_entries() {
+    local entries_file="$1" tmp
+    tmp="$(mktemp)"
+    mkdir -p "$(dirname "$MANAGED_STATIC_IP_FILE")"
+    {
+        [[ -r "$MANAGED_STATIC_IP_FILE" ]] && cat "$MANAGED_STATIC_IP_FILE"
+        cat "$entries_file"
+    } | awk -F '|' '
+        NF >= 3 && $1 != "" && $1 !~ /^#/ && $2 != "" && $3 != "" {
+            split($2, parts, "/")
+            ip = parts[1]
+            if (!(ip in order)) {
+                order[ip] = ++n
+                ips[n] = ip
+            }
+            rows[ip] = $1 "|" ip "/32|" $3
+        }
+        END {
+            for (i = 1; i <= n; i++) print rows[ips[i]]
+        }
+    ' > "$tmp"
+    install -m 0600 "$tmp" "$MANAGED_STATIC_IP_FILE"
+    rm -f "$tmp"
+}
+
+is_interactive_session() {
+    [[ -t 0 ]] || [[ "${KTO_ADDITIONAL_IP_INTERACTIVE:-0}" == "1" ]]
 }
 
 existing_source_rule() {
@@ -331,10 +439,10 @@ existing_source_rule() {
 
 discover_existing_extra_state() {
     local primary_interface_name="$1" primary_ip="$2" output_file="$3"
-    local interface ip_cidr ip gateway network_cidr mac metric table priority existing_rule suffix table_offset
+    local interface ip_cidr ip gateway network_cidr mac metric table priority existing_rule suffix table_offset next_slot
     local index=0
     local candidates
-    local -A table_counts=()
+    local -A table_counts=() used_tables=() used_priorities=()
 
     DISCOVERED_EXTRA_COUNT=0
     DISCOVERED_SKIPPED_COUNT=0
@@ -342,6 +450,22 @@ discover_existing_extra_state() {
     candidates="$(mktemp)"
     ip -4 -o address show scope global 2>/dev/null |
         awk '{print $2 "|" $4}' | sort -uV > "$candidates"
+
+    # Pre-seed used tables/priorities from existing kernel rules so adding a new IP never collides.
+    while IFS='|' read -r table priority; do
+        [[ "$table" =~ ^[0-9]+$ ]] && used_tables["$table"]=1
+        [[ "$priority" =~ ^[0-9]+$ ]] && used_priorities["$priority"]=1
+    done < <(ip -4 rule show 2>/dev/null | awk '
+        {
+            priority = $1
+            sub(/:$/, "", priority)
+            table = ""
+            for (i = 1; i <= NF; i++) {
+                if (($i == "lookup" || $i == "table") && i < NF) table = $(i + 1)
+            }
+            if (priority ~ /^[0-9]+$/ && table ~ /^[0-9]+$/) print table "|" priority
+        }
+    ' || true)
 
     while IFS='|' read -r interface ip_cidr; do
         interface="${interface%%@*}"
@@ -354,7 +478,10 @@ discover_existing_extra_state() {
         if [[ -z "$gateway" && "$interface" == "$primary_interface_name" ]]; then
             gateway="$(interface_gateway "$primary_interface_name")"
         fi
-        network_cidr="$(network_for_cidr "$ip_cidr" 2>> "$LOG_FILE" || true)"
+        if [[ -z "$gateway" ]]; then
+            gateway="$(static_ip_saved_gateway "$interface" "$ip")"
+        fi
+        network_cidr="$(interface_network_for_ip "$interface" "$ip_cidr" 2>> "$LOG_FILE" || true)"
         if [[ -z "$gateway" || -z "$network_cidr" ]]; then
             DISCOVERED_SKIPPED_COUNT=$(( DISCOVERED_SKIPPED_COUNT + 1 ))
             warn "${interface} ${ip_cidr}: не найден шлюз или сеть; адрес пропущен без изменений"
@@ -377,12 +504,22 @@ discover_existing_extra_state() {
                 table=$(( 100 + 10#$suffix ))
                 table_offset="${table_counts[$table]:-0}"
                 priority=$(( table * 100 + table_offset ))
+                while [[ -n "${used_priorities[$priority]+x}" ]]; do
+                    table_offset=$(( table_offset + 1 ))
+                    priority=$(( table * 100 + table_offset ))
+                done
                 table_counts[$table]=$(( table_offset + 1 ))
             else
-                table=$(( 5200 + index ))
-                priority=$(( 15200 + index ))
+                next_slot=1
+                while [[ -n "${used_tables[$(( 5200 + next_slot ))]+x}" || -n "${used_priorities[$(( 15200 + next_slot ))]+x}" ]]; do
+                    next_slot=$(( next_slot + 1 ))
+                done
+                table=$(( 5200 + next_slot ))
+                priority=$(( 15200 + next_slot ))
             fi
         fi
+        used_tables["$table"]=1
+        used_priorities["$priority"]=1
         printf '%s|%s|%d|%s|%s|%s|%d|%d\n' \
             "$interface" "$mac" "$metric" "$ip_cidr" "$gateway" "$network_cidr" "$table" "$priority" >> "$output_file"
     done < "$candidates"
@@ -454,10 +591,28 @@ render_source_route_script() {
 set -u
 EOF
         printf 'STATE_FILE=%q\n' "$MANAGED_ROUTE_STATE_FILE"
+        printf 'STATIC_FILE=%q\n' "$MANAGED_STATIC_IP_FILE"
         cat <<'EOF'
 
-[[ -r "$STATE_FILE" ]] || exit 0
+[[ -r "$STATE_FILE" || -r "$STATIC_FILE" ]] || exit 0
 failed=0
+
+ensure_static_ips() {
+    local s_iface s_cidr _s_gw s_ip
+    [[ -r "$STATIC_FILE" ]] || return 0
+    while IFS='|' read -r s_iface s_cidr _s_gw; do
+        [[ -n "$s_iface" && -n "$s_cidr" ]] || continue
+        [[ "$s_iface" == \#* ]] && continue
+        s_ip="${s_cidr%%/*}"
+        ip link show dev "$s_iface" >/dev/null 2>&1 || continue
+        if ! ip -4 -o address show dev "$s_iface" scope global 2>/dev/null |
+            awk '{split($4, value, "/"); print value[1]}' | grep -Fqx "$s_ip"; then
+            ip -4 address replace "${s_ip}/32" dev "$s_iface" noprefixroute 2>/dev/null ||
+                ip -4 address add "${s_ip}/32" dev "$s_iface" noprefixroute 2>/dev/null ||
+                ip -4 address add "${s_ip}/32" dev "$s_iface" 2>/dev/null || failed=1
+        fi
+    done < "$STATIC_FILE"
+}
 
 source_rule_count() {
     local wanted_ip="$1" wanted_table="$2" wanted_priority="$3"
@@ -482,19 +637,23 @@ source_rule_count() {
 }
 
 for _ in $(seq 1 30); do
+    ensure_static_ips
     pending=0
-    while IFS='|' read -r interface mac metric ip_cidr gateway network_cidr table priority; do
-        [[ -n "$interface" && -n "$ip_cidr" ]] || continue
-        ip="${ip_cidr%%/*}"
-        if ! ip -4 -o address show dev "$interface" scope global 2>/dev/null |
-            awk '{split($4, value, "/"); print value[1]}' | grep -Fqx "$ip"; then
-            pending=1
-        fi
-    done < "$STATE_FILE"
+    if [[ -r "$STATE_FILE" ]]; then
+        while IFS='|' read -r interface mac metric ip_cidr gateway network_cidr table priority; do
+            [[ -n "$interface" && -n "$ip_cidr" ]] || continue
+            ip="${ip_cidr%%/*}"
+            if ! ip -4 -o address show dev "$interface" scope global 2>/dev/null |
+                awk '{split($4, value, "/"); print value[1]}' | grep -Fqx "$ip"; then
+                pending=1
+            fi
+        done < "$STATE_FILE"
+    fi
     (( pending == 0 )) && break
     sleep 1
 done
 
+[[ -r "$STATE_FILE" ]] || exit "$failed"
 while IFS='|' read -r interface mac metric ip_cidr gateway network_cidr table priority; do
     [[ -n "$interface" && -n "$ip_cidr" && -n "$gateway" && -n "$network_cidr" ]] || continue
     ip="${ip_cidr%%/*}"
@@ -532,6 +691,7 @@ render_source_route_unit() {
 Description=KTO additional IP source routes
 Wants=network-online.target
 After=network-online.target
+Before=haproxy.service docker.service
 
 [Service]
 Type=oneshot
@@ -690,8 +850,8 @@ print_non_openstack_diagnostics() {
     fail "Metadata нет, и готовых дополнительных IPv4 со шлюзом система не показывает."
     printf '\nЧто нужно сделать:\n'
     printf '1. Привязать дополнительные IP/сетевые карты в панели провайдера.\n'
-    printf '2. Настроить для них IP/маску и шлюз по инструкции провайдера (или включить DHCP).\n'
-    printf '3. Повторно запустить этот пункт: готовые адреса будут найдены автоматически.\n'
+    printf '2. Добавить статический IP прямо через kto: kto add-ip <IP> (или пункт меню «Добавить статический доп. IP»).\n'
+    printf '3. Либо настроить IP/маску и шлюз вручную и повторно запустить этот пункт.\n'
     printf '\nСейчас система видит:\n'
     ip -br -4 address 2>/dev/null || true
     printf '\nСетевые интерфейсы:\n'
@@ -703,13 +863,34 @@ print_non_openstack_diagnostics() {
 
 setup_existing_source_routes() {
     local primary_interface_name="$1" primary_ip="$2" state_file="$3"
+    local primary_gw="" manual_input="" rc=0
+    local -a tokens=()
 
     warn "OpenStack metadata недоступны; проверяю уже настроенные интерфейсы и IP."
     if ! command -v systemctl >/dev/null 2>&1; then
         fail "Для постоянных source routes нужен systemd (команда systemctl не найдена)."
         return 1
     fi
+    ensure_static_additional_ips_present
     if ! discover_existing_extra_state "$primary_interface_name" "$primary_ip" "$state_file"; then
+        if is_interactive_session; then
+            primary_gw="$(interface_gateway "$primary_interface_name")"
+            if [[ -n "$primary_gw" ]]; then
+                printf '\n[..] Готовых доп. IP в системе нет.\n'
+                printf '     Основной интерфейс: %s | IP: %s | Шлюз: %s\n' \
+                    "$primary_interface_name" "$primary_ip" "$primary_gw"
+                printf '     Если хостер выдал доп. IPv4 в панели — можно завести его прямо сейчас как безопасный /32 (без правки Netplan).\n'
+                printf 'Введи доп. IPv4 через пробел/запятую (Enter = пропустить): '
+                IFS= read -r manual_input || manual_input=""
+                manual_input="${manual_input//,/ }"
+                manual_input="${manual_input//;/ }"
+                IFS=$' \t\r\n' read -r -a tokens <<< "$manual_input"
+                if (( ${#tokens[@]} > 0 )); then
+                    add_static_additional_ips "${tokens[@]}" || rc=$?
+                    return "$rc"
+                fi
+            fi
+        fi
         print_non_openstack_diagnostics
         return 1
     fi
@@ -1009,6 +1190,7 @@ optimize_all_ip_networks() {
     state_file="$(mktemp)"
     printf -v cleanup_command 'rm -f -- %q; trap - RETURN' "$state_file"
     trap "$cleanup_command" RETURN
+    ensure_static_additional_ips_present
     info "Проверяю текущие интерфейсы и source routes"
     if discover_existing_extra_state "$primary_interface_name" "$primary_ip" "$state_file"; then
         ok "Найдено дополнительных IPv4: ${DISCOVERED_EXTRA_COUNT}"
@@ -1203,10 +1385,368 @@ setup_additional_ips() {
     print_result_table "$primary_interface_name" "$primary_ip" "$final_state"
 }
 
-show_status() {
-    local primary_interface_name primary_ip route_service_status="-" route_timer_status="-" route_result="-"
+add_static_additional_ips() {
+    local primary_interface_name primary_ip primary_gw target_interface="" target_gateway="" force=0
+    local raw_input="" token ip prefix existing_cidr temp_added temp_route external verified_count=0
+    local entries_file state_file cleanup_command rc=0
+    local -a raw_tokens=() candidate_ips=()
+    local -A seen_ips=()
+
+    require_root
+    require_commands
+    init_log
+
+    while (( $# > 0 )); do
+        case "$1" in
+            --interface|-i)
+                [[ $# -ge 2 ]] || { fail "Для $1 нужно указать имя интерфейса"; return 1; }
+                target_interface="$2"
+                shift 2
+                ;;
+            --gateway|-g)
+                [[ $# -ge 2 ]] || { fail "Для $1 нужно указать IPv4 шлюза"; return 1; }
+                target_gateway="$2"
+                shift 2
+                ;;
+            --force|-f)
+                force=1
+                shift
+                ;;
+            --)
+                shift
+                while (( $# > 0 )); do raw_tokens+=("$1"); shift; done
+                ;;
+            *)
+                raw_tokens+=("$1")
+                shift
+                ;;
+        esac
+    done
+
     primary_interface_name="$(primary_interface)"
     primary_ip="$(primary_ipv4)"
+    primary_gw="$(interface_gateway "$primary_interface_name")"
+    if [[ -z "$primary_interface_name" || -z "$primary_ip" ]]; then
+        fail "Не смог определить основной интерфейс или IPv4. Ничего не изменено."
+        return 1
+    fi
+
+    [[ -n "$target_interface" ]] || target_interface="$primary_interface_name"
+    if ! ip link show dev "$target_interface" >/dev/null 2>&1; then
+        fail "Интерфейс ${target_interface} не найден."
+        return 1
+    fi
+    if [[ -z "$target_gateway" ]]; then
+        target_gateway="$(interface_gateway "$target_interface")"
+        [[ -n "$target_gateway" ]] || target_gateway="$primary_gw"
+    fi
+    if [[ -z "$target_gateway" ]] || ! validate_usable_ipv4 "$target_gateway"; then
+        fail "Не удалось определить корректный IPv4-шлюз для ${target_interface}. Передай --gateway <IP>."
+        return 1
+    fi
+
+    if (( ${#raw_tokens[@]} == 0 )); then
+        if ! is_interactive_session; then
+            fail "Укажи один или несколько IPv4: kto add-ip <IP> [IP2 ...]"
+            return 1
+        fi
+        printf 'Основной интерфейс: %s | Основной IP: %s | Шлюз: %s\n' \
+            "$target_interface" "$primary_ip" "$target_gateway"
+        if [[ -s "$MANAGED_STATIC_IP_FILE" ]]; then
+            printf 'Уже сохранённые статические доп. IP:\n'
+            awk -F '|' '$1 != "" && $1 !~ /^#/ { printf "  - %s (%s via %s)\n", $2, $1, $3 }' "$MANAGED_STATIC_IP_FILE"
+        fi
+        printf 'Введи доп. IPv4 через пробел/запятую (Enter = отмена): '
+        IFS= read -r raw_input || raw_input=""
+        raw_input="${raw_input//,/ }"
+        raw_input="${raw_input//;/ }"
+        IFS=$' \t\r\n' read -r -a raw_tokens <<< "$raw_input"
+        if (( ${#raw_tokens[@]} == 0 )); then
+            ok "Отменено; ничего не изменено."
+            return 0
+        fi
+    fi
+
+    for token in "${raw_tokens[@]}"; do
+        local -a parts=()
+        token="${token//,/ }"
+        token="${token//;/ }"
+        IFS=$' \t\r\n' read -r -a parts <<< "$token"
+        local part
+        for part in "${parts[@]}"; do
+            [[ -n "$part" ]] || continue
+            ip="${part%%/*}"
+            prefix=""
+            if [[ "$part" == */* ]]; then
+                prefix="${part#*/}"
+                if [[ ! "$prefix" =~ ^[0-9]+$ ]] || (( 10#$prefix < 1 || 10#$prefix > 32 )); then
+                    warn "${part}: некорректная маска CIDR; пропускаю"
+                    continue
+                fi
+            fi
+            if ! validate_usable_ipv4 "$ip"; then
+                warn "${part}: некорректный IPv4; пропускаю"
+                continue
+            fi
+            if [[ "$ip" == "$primary_ip" ]]; then
+                warn "${ip}: это основной IP сервера; пропускаю"
+                continue
+            fi
+            if [[ -n "$prefix" && "$prefix" != "32" ]]; then
+                info "${ip}: маска /${prefix} нормализована в безопасный /32 (чтобы не перехватить primary у ${primary_ip})"
+            fi
+            if [[ -z "${seen_ips[$ip]+x}" ]]; then
+                seen_ips["$ip"]=1
+                candidate_ips+=("$ip")
+            fi
+        done
+    done
+
+    if (( ${#candidate_ips[@]} == 0 )); then
+        fail "Не осталось корректных дополнительных IPv4 для добавления."
+        return 1
+    fi
+
+    info "Применяю безопасные multi-WAN sysctl перед проверкой"
+    if ! write_multiwan_sysctl; then
+        fail "Не удалось применить multi-WAN sysctl. Ничего не изменено."
+        return 1
+    fi
+
+    entries_file="$(mktemp)"
+    state_file="$(mktemp)"
+    printf -v cleanup_command 'rm -f -- %q %q; trap - RETURN' "$entries_file" "$state_file"
+    trap "$cleanup_command" RETURN
+
+    for ip in "${candidate_ips[@]}"; do
+        temp_added=0
+        temp_route=0
+        existing_cidr="$(ip -4 -o address show dev "$target_interface" scope global 2>/dev/null |
+            awk -v wanted="$ip" '{split($4, p, "/"); if (p[1] == wanted) {print $4; exit}}' || true)"
+
+        if [[ -z "$existing_cidr" ]]; then
+            info "Поднимаю временно ${ip}/32 на ${target_interface} для проверки"
+            if ! ip -4 address add "${ip}/32" dev "$target_interface" noprefixroute >> "$LOG_FILE" 2>&1 &&
+                ! ip -4 address add "${ip}/32" dev "$target_interface" >> "$LOG_FILE" 2>&1; then
+                warn "${ip}: не удалось назначить на ${target_interface}"
+                continue
+            fi
+            temp_added=1
+        elif [[ "$existing_cidr" != "${ip}/32" ]]; then
+            if ip -4 -o address show dev "$target_interface" secondary 2>/dev/null |
+                awk '{print $4}' | grep -Fqx "$existing_cidr"; then
+                if ip -4 address replace "${ip}/32" dev "$target_interface" noprefixroute >> "$LOG_FILE" 2>&1 ||
+                    ip -4 address add "${ip}/32" dev "$target_interface" noprefixroute >> "$LOG_FILE" 2>&1 ||
+                    ip -4 address add "${ip}/32" dev "$target_interface" >> "$LOG_FILE" 2>&1; then
+                    ip -4 address del "$existing_cidr" dev "$target_interface" >> "$LOG_FILE" 2>&1 || true
+                    ok "${ip}: переведён с временного ${existing_cidr} на безопасный /32"
+                fi
+            fi
+        fi
+
+        if ! main_route_healthy "$primary_interface_name" "$primary_ip"; then
+            if (( temp_added == 1 )); then
+                ip -4 address del "${ip}/32" dev "$target_interface" >> "$LOG_FILE" 2>&1 || true
+            fi
+            fail "Основной маршрут изменился во время проверки ${ip}. Изменения откачены."
+            return 1
+        fi
+
+        if [[ "$target_interface" != "$primary_interface_name" ]]; then
+            ip -4 route replace default via "$target_gateway" dev "$target_interface" onlink table 5299 >> "$LOG_FILE" 2>&1 || true
+            ip -4 rule add from "${ip}/32" table 5299 priority 15299 >> "$LOG_FILE" 2>&1 || true
+            temp_route=1
+        fi
+
+        info "Проверяю выход в интернет через ${ip}"
+        external="$(bound_public_ip "$ip" || true)"
+
+        if (( temp_route == 1 )); then
+            ip -4 rule del from "${ip}/32" table 5299 priority 15299 >> "$LOG_FILE" 2>&1 || true
+            ip -4 route del default via "$target_gateway" dev "$target_interface" table 5299 >> "$LOG_FILE" 2>&1 || true
+        fi
+
+        if [[ "$external" == "$ip" ]]; then
+            ok "${ip}: живой, выходит наружу как ${external}"
+            printf '%s|%s/32|%s\n' "$target_interface" "$ip" "$target_gateway" >> "$entries_file"
+            verified_count=$(( verified_count + 1 ))
+        elif [[ -n "$external" ]]; then
+            ok "${ip}: доступ в интернет есть (через NAT: ${external})"
+            printf '%s|%s/32|%s\n' "$target_interface" "$ip" "$target_gateway" >> "$entries_file"
+            verified_count=$(( verified_count + 1 ))
+        elif (( force == 1 )); then
+            warn "${ip}: HTTPS-проверка не прошла, но передан --force — сохраняю"
+            printf '%s|%s/32|%s\n' "$target_interface" "$ip" "$target_gateway" >> "$entries_file"
+            verified_count=$(( verified_count + 1 ))
+        else
+            if (( temp_added == 1 )); then
+                ip -4 address del "${ip}/32" dev "$target_interface" >> "$LOG_FILE" 2>&1 || true
+            fi
+            warn "${ip}: не прошёл проверку выхода в интернет (хостер ещё не пробросил IP или опечатка) — откачен без изменений"
+        fi
+    done
+
+    if (( verified_count == 0 )); then
+        fail "Ни один из указанных IP не прошёл проверку. Ничего не сохранено."
+        return 1
+    fi
+
+    save_static_additional_ip_entries "$entries_file"
+    ensure_static_additional_ips_present
+
+    if ! discover_existing_extra_state "$primary_interface_name" "$primary_ip" "$state_file"; then
+        fail "Не удалось собрать таблицу маршрутов для сохранённых доп. IP."
+        return 1
+    fi
+    info "Сохраняю постоянные /32 адреса, source routes и self-heal (без правки Netplan)"
+    if ! install_source_route_manager "$state_file" "$primary_interface_name" "$primary_ip"; then
+        return 1
+    fi
+    ok "Статические доп. IP (/32) сохранены в ${MANAGED_STATIC_IP_FILE} (восстанавливаются при загрузке до HAProxy/Docker и каждые $(normalized_route_heal_interval)s)"
+    sleep 1
+    print_result_table "$primary_interface_name" "$primary_ip" "$state_file" || rc=$?
+    return "$rc"
+}
+
+remove_static_additional_ips() {
+    local primary_interface_name primary_ip raw_input="" token ip s_iface s_cidr s_gw s_ip
+    local state_file tmp_static cleanup_command removed=0
+    local -a raw_tokens=() targets=() removed_entries=()
+    local -A want_remove=()
+
+    require_root
+    require_commands
+    init_log
+
+    primary_interface_name="$(primary_interface)"
+    primary_ip="$(primary_ipv4)"
+    if [[ -z "$primary_interface_name" || -z "$primary_ip" ]]; then
+        fail "Не смог определить основной интерфейс или IPv4."
+        return 1
+    fi
+    if [[ ! -s "$MANAGED_STATIC_IP_FILE" ]]; then
+        warn "Сохранённых статических доп. IP нет (${MANAGED_STATIC_IP_FILE})."
+        return 0
+    fi
+
+    while (( $# > 0 )); do
+        raw_tokens+=("$1")
+        shift
+    done
+
+    if (( ${#raw_tokens[@]} == 0 )); then
+        if ! is_interactive_session; then
+            fail "Укажи IP для удаления или all: kto del-ip <IP|all>"
+            return 1
+        fi
+        printf 'Сохранённые статические доп. IP:\n'
+        awk -F '|' '$1 != "" && $1 !~ /^#/ { printf "  - %s (%s via %s)\n", $2, $1, $3 }' "$MANAGED_STATIC_IP_FILE"
+        printf 'Введи IP для удаления через пробел/запятую (или all, Enter = отмена): '
+        IFS= read -r raw_input || raw_input=""
+        raw_input="${raw_input//,/ }"
+        raw_input="${raw_input//;/ }"
+        IFS=$' \t\r\n' read -r -a raw_tokens <<< "$raw_input"
+        if (( ${#raw_tokens[@]} == 0 )); then
+            ok "Отменено; ничего не изменено."
+            return 0
+        fi
+    fi
+
+    for token in "${raw_tokens[@]}"; do
+        local -a parts=()
+        token="${token//,/ }"
+        token="${token//;/ }"
+        IFS=$' \t\r\n' read -r -a parts <<< "$token"
+        local part
+        for part in "${parts[@]}"; do
+            [[ -n "$part" ]] || continue
+            if [[ "${part,,}" == "all" ]]; then
+                targets=("ALL")
+                break 2
+            fi
+            ip="${part%%/*}"
+            if [[ "$ip" == "$primary_ip" ]]; then
+                warn "${ip}: основной IP сервера удалять нельзя; пропускаю"
+                continue
+            fi
+            want_remove["$ip"]=1
+            targets+=("$ip")
+        done
+    done
+
+    if (( ${#targets[@]} == 0 )); then
+        fail "Не указано ни одного IP для удаления."
+        return 1
+    fi
+
+    tmp_static="$(mktemp)"
+    state_file="$(mktemp)"
+    printf -v cleanup_command 'rm -f -- %q %q; trap - RETURN' "$tmp_static" "$state_file"
+    trap "$cleanup_command" RETURN
+
+    while IFS='|' read -r s_iface s_cidr s_gw; do
+        [[ -n "$s_iface" && -n "$s_cidr" ]] || continue
+        [[ "$s_iface" == \#* ]] && continue
+        s_ip="${s_cidr%%/*}"
+        if [[ "$s_ip" != "$primary_ip" ]] && { [[ "${targets[0]}" == "ALL" ]] || [[ -n "${want_remove[$s_ip]+x}" ]]; }; then
+            removed_entries+=("${s_iface}|${s_ip}")
+            removed=$(( removed + 1 ))
+        else
+            printf '%s|%s|%s\n' "$s_iface" "$s_cidr" "$s_gw" >> "$tmp_static"
+        fi
+    done < "$MANAGED_STATIC_IP_FILE"
+
+    if (( removed == 0 )); then
+        warn "Указанные IP не найдены в ${MANAGED_STATIC_IP_FILE}."
+        return 1
+    fi
+
+    if [[ -s "$tmp_static" ]]; then
+        install -m 0600 "$tmp_static" "$MANAGED_STATIC_IP_FILE"
+    else
+        rm -f "$MANAGED_STATIC_IP_FILE"
+    fi
+
+    local entry r_iface r_ip r_cidr
+    for entry in "${removed_entries[@]}"; do
+        r_iface="${entry%%|*}"
+        r_ip="${entry#*|}"
+        while read -r r_cidr; do
+            [[ -n "$r_cidr" ]] || continue
+            if [[ "$r_cidr" == "${r_ip}/32" ]] ||
+                ip -4 -o address show dev "$r_iface" secondary 2>/dev/null | awk '{print $4}' | grep -Fqx "$r_cidr"; then
+                ip -4 address del "$r_cidr" dev "$r_iface" >> "$LOG_FILE" 2>&1 || true
+            fi
+        done < <(ip -4 -o address show dev "$r_iface" scope global 2>/dev/null |
+            awk -v wanted="$r_ip" '{split($4, p, "/"); if (p[1] == wanted) print $4}' || true)
+        ok "Удалён статический доп. IP: ${r_ip} с ${r_iface}"
+    done
+
+    if discover_existing_extra_state "$primary_interface_name" "$primary_ip" "$state_file"; then
+        install_source_route_manager "$state_file" "$primary_interface_name" "$primary_ip" || return 1
+    else
+        systemctl disable --now "$MANAGED_ROUTE_TIMER" >> "$LOG_FILE" 2>&1 || true
+        systemctl disable --now "$MANAGED_ROUTE_SERVICE" >> "$LOG_FILE" 2>&1 || true
+        if [[ -f "$MANAGED_ROUTE_STATE_FILE" ]]; then
+            remove_source_routes_from_state "$MANAGED_ROUTE_STATE_FILE"
+            rm -f "$MANAGED_ROUTE_STATE_FILE"
+        fi
+    fi
+
+    if ! main_route_healthy "$primary_interface_name" "$primary_ip"; then
+        fail "Основной маршрут изменился!"
+        return 1
+    fi
+    ok "Основной SSH-маршрут сохранён: ${primary_ip} через ${primary_interface_name}"
+}
+
+show_status() {
+    local primary_interface_name primary_ip route_service_status="-" route_timer_status="-" route_result="-" static_count=0
+    primary_interface_name="$(primary_interface)"
+    primary_ip="$(primary_ipv4)"
+    if [[ -r "$MANAGED_STATIC_IP_FILE" ]]; then
+        static_count="$(awk -F '|' 'NF >= 3 && $1 != "" && $1 !~ /^#/ {c++} END {print c + 0}' "$MANAGED_STATIC_IP_FILE" 2>/dev/null || echo 0)"
+    fi
     if command -v systemctl >/dev/null 2>&1 && [[ -f "$MANAGED_ROUTE_UNIT_FILE" ]]; then
         route_service_status="$(systemctl is-active "$MANAGED_ROUTE_SERVICE" 2>/dev/null || true)"
         [[ -n "$route_service_status" ]] || route_service_status="inactive"
@@ -1220,6 +1760,7 @@ show_status() {
     printf 'kto additional IP %s\n' "$ADDITIONAL_IP_BUILD"
     printf 'Основной: %s %s\n' "${primary_interface_name:--}" "${primary_ip:--}"
     printf 'Netplan: %s\n' "$([[ -f "$MANAGED_NETPLAN_FILE" ]] && echo OK || echo '-')"
+    printf 'Static extra IPs (/32): %s\n' "$static_count"
     printf 'Source-route state: %s\n' "$([[ -f "$MANAGED_ROUTE_STATE_FILE" ]] && echo OK || echo '-')"
     printf 'Source-route service: %s (result: %s)\n' "$route_service_status" "$route_result"
     printf 'Source-route self-heal: %s\n' "$route_timer_status"
@@ -1233,10 +1774,12 @@ show_status() {
 main() {
     case "${1:-setup}" in
         setup|apply|install) setup_additional_ips ;;
+        add|static-add) shift; add_static_additional_ips "$@" ;;
+        remove|del|static-remove) shift; remove_static_additional_ips "$@" ;;
         optimize|repair|heal) optimize_all_ip_networks ;;
         status|check) show_status ;;
         *)
-            echo "Использование: $0 setup|optimize|status"
+            echo "Использование: $0 setup|add|remove|optimize|status"
             return 1
             ;;
     esac

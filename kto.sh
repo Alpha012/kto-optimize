@@ -7,7 +7,7 @@ IFS=$'\n\t'
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 KTO_RAW_BASE="${KTO_RAW_BASE:-https://raw.githubusercontent.com/Alpha012/kto-optimize/main}"
 SCRIPT_VERSION="1.4.8.8"
-SCRIPT_BUILD="v367"
+SCRIPT_BUILD="v368"
 NODE_PORT="${KTO_NODE_PORT:-1488}"
 PANEL_IP="${KTO_PANEL_IP:-64.188.91.72}"
 WARP_INSTALL_URL="${KTO_WARP_INSTALL_URL:-https://raw.githubusercontent.com/tagashi666/vps-warp/main/warp_install.sh}"
@@ -6156,7 +6156,7 @@ ensure_haproxy_firewall_guard() {
     [[ -n "$listener_ports" ]] || return 0
 
     if "${SUDO[@]}" test -x "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null &&
-        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v367"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
+        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v368"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
         manager_current=1
     fi
     if "${SUDO[@]}" test -s "$HAPROXY_FIREWALL_UNIT" 2>/dev/null &&
@@ -6169,7 +6169,7 @@ ensure_haproxy_firewall_guard() {
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-KTO_HAPROXY_FIREWALL_BUILD="v367"
+KTO_HAPROXY_FIREWALL_BUILD="v368"
 CONFIG="${KTO_HAPROXY_CONFIG:-/etc/haproxy/haproxy.cfg}"
 
 command -v ufw >/dev/null 2>&1 || exit 0
@@ -9820,6 +9820,24 @@ optimize_additional_ip_networks() {
     must "Установка сетевых зависимостей" apt_install_with_update_if_missing curl python3 iproute2 netplan.io procps
     ensure_additional_ip_manager
     "${SUDO[@]}" "$ADDITIONAL_IP_MANAGER" optimize
+}
+
+add_static_additional_ips() {
+    header
+    need_root
+    stage "Добавление статических дополнительных IP (/32)"
+    must "Установка сетевых зависимостей" apt_install_with_update_if_missing curl python3 iproute2 procps
+    ensure_additional_ip_manager
+    "${SUDO[@]}" "$ADDITIONAL_IP_MANAGER" add "$@"
+}
+
+remove_static_additional_ips() {
+    header
+    need_root
+    stage "Удаление статических дополнительных IP"
+    must "Установка сетевых зависимостей" apt_install_with_update_if_missing curl python3 iproute2 procps
+    ensure_additional_ip_manager
+    "${SUDO[@]}" "$ADDITIONAL_IP_MANAGER" remove "$@"
 }
 
 install_remna_egress_manager() {
@@ -17068,12 +17086,18 @@ additional_ip_menu() {
     while true; do
         labels=(
             "Проверить и завести дополнительные IP"
+            "Добавить статический доп. IP (/32)"
             "Оптимизировать сеть всех IP"
         )
         actions=(
             "additional-ips"
+            "additional-ips-add"
             "additional-ips-optimize"
         )
+        if "${SUDO[@]}" test -s /etc/kto-additional-ips-static.conf 2>/dev/null; then
+            labels+=("Удалить статический доп. IP")
+            actions+=("additional-ips-remove")
+        fi
         if [[ "$MACHINE_MODE" == "whitelist" ]]; then
             title="ДОП. IP И МОНИТОР"
             labels+=("btop")
@@ -17091,6 +17115,8 @@ additional_ip_menu() {
 
         case "$MENU_SELECTED_ACTION" in
             additional-ips) setup_additional_ips || true; menu_pause ;;
+            additional-ips-add) add_static_additional_ips || true; menu_pause ;;
+            additional-ips-remove) remove_static_additional_ips || true; menu_pause ;;
             additional-ips-optimize) optimize_additional_ip_networks || true; menu_pause ;;
             btop) run_btop_for_ip || menu_pause ;;
             multi-ip-monitor) run_multi_ip_cpu_monitor || menu_pause ;;
@@ -17244,6 +17270,8 @@ main() {
         dpi-ip-test|dpi-ip|tspu-ip-test|tspu-ip) shift; run_tspu_ip_test "${1:-}" "${2:-}" ;;
         mtr-batch|batch-mtr|multi-mtr|tcp-mtr-batch) shift; run_mtr_batch "$@" ;;
         additional-ips|extra-ips|multi-ip|multiwan) setup_additional_ips ;;
+        additional-ips-add|extra-ips-add|add-ip) shift; add_static_additional_ips "$@" ;;
+        additional-ips-remove|extra-ips-remove|del-ip|remove-ip) shift; remove_static_additional_ips "$@" ;;
         additional-ips-optimize|extra-ips-optimize|multi-ip-optimize|multiwan-optimize|network-repair) optimize_additional_ip_networks ;;
         remnawave-egress|remna-egress|reality-egress|xray-egress) shift; configure_remnawave_egress "${1:-menu}" ;;
         bypass-node|remnanode-bypass|quota-node) shift; manage_bypass_node "$@" ;;

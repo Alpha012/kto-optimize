@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -89,15 +90,15 @@ printf '%s\\n' "${{#SUDO[@]}}" "${{SUDO[*]}}" "$lookups"
                 self.assertEqual(result.stdout.splitlines(), expected)
 
     def test_build_markers_stay_in_sync(self):
-        self.assertIn('SCRIPT_BUILD="v367"', KTO)
-        self.assertIn('PUSH_BUILD="v367"', PUSH)
-        self.assertIn('COLLECTOR_BUILD = "v367"', COLLECTOR)
-        self.assertIn('MOBILE443_BUILD="v367"', MOBILE443)
-        self.assertIn('ADDITIONAL_IP_BUILD="v367"', ADDITIONAL_IPS)
-        self.assertIn('REMNA_EGRESS_BUILD="v367"', REMNA_EGRESS)
-        self.assertIn('HAPROXY_BANDWIDTH_BUILD="v367"', HAPROXY_BANDWIDTH)
-        self.assertIn('HAPROXY_GUARD_BUILD="v367"', HAPROXY_GUARD)
-        self.assertIn('DPI_PREFLIGHT_BUILD = "v367"', DPI_PREFLIGHT)
+        self.assertIn('SCRIPT_BUILD="v368"', KTO)
+        self.assertIn('PUSH_BUILD="v368"', PUSH)
+        self.assertIn('COLLECTOR_BUILD = "v368"', COLLECTOR)
+        self.assertIn('MOBILE443_BUILD="v368"', MOBILE443)
+        self.assertIn('ADDITIONAL_IP_BUILD="v368"', ADDITIONAL_IPS)
+        self.assertIn('REMNA_EGRESS_BUILD="v368"', REMNA_EGRESS)
+        self.assertIn('HAPROXY_BANDWIDTH_BUILD="v368"', HAPROXY_BANDWIDTH)
+        self.assertIn('HAPROXY_GUARD_BUILD="v368"', HAPROXY_GUARD)
+        self.assertIn('DPI_PREFLIGHT_BUILD = "v368"', DPI_PREFLIGHT)
 
     def test_runtime_temp_and_storage_preflight_protect_root_disk(self):
         runtime = function_body(KTO, "prepare_runtime_tmpdir")
@@ -2099,6 +2100,171 @@ grep -q 'Основной IP не прошёл HTTPS-проверку' <<< "$out
             capture_output=True,
             text=True,
             timeout=30,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_static_additional_ip_add_remove_warp_ignore_and_no_table_collision(self):
+        ip_menu = function_body(KTO, "additional_ip_menu")
+        self.assertIn('"Добавить статический доп. IP (/32)"', ip_menu)
+        self.assertIn('"additional-ips-add"', ip_menu)
+        self.assertIn('"additional-ips-remove"', ip_menu)
+        self.assertIn('additional-ips-add|extra-ips-add|add-ip)', KTO)
+        self.assertIn('additional-ips-remove|extra-ips-remove|del-ip|remove-ip)', KTO)
+
+        bash = bash_executable()
+        if bash is None:
+            self.skipTest("bash is unavailable")
+
+        harness = r'''
+source <(sed '/^main /d' scripts/kto-additional-ips.sh)
+python3() { "$KTO_TEST_PYTHON" "$@" | tr -d '\r'; }
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+LOG_FILE="$root/log"
+MANAGED_STATIC_IP_FILE="$root/static.conf"
+MANAGED_ROUTE_STATE_FILE="$root/routes.conf"
+
+# 1. warp* interfaces are ignored without warning
+! is_candidate_interface warp
+! is_candidate_interface warp0
+is_candidate_interface ens3
+
+# 2. /32 subnet resolution: same-subnet uses connected /24, foreign routed /32 stays /32
+ip() {
+    if [[ "${1:-}" == -4 && "${2:-}" == -o && "${3:-}" == address && "${4:-}" == show ]]; then
+        printf '%s\n' \
+            '2: ens3 inet 185.178.195.105/24 brd 185.178.195.255 scope global ens3' \
+            '2: ens3 inet 185.178.195.160/32 scope global ens3' \
+            '2: ens3 inet 185.178.195.170/32 scope global ens3' \
+            '2: ens3 inet 45.90.10.20/32 scope global ens3' \
+            '5: warp inet 172.16.0.2/32 scope global warp'
+        return 0
+    elif [[ "${1:-}" == -4 && "${2:-}" == rule && "${3:-}" == show ]]; then
+        printf '15201: from 185.178.195.170 lookup 5201\n'
+        return 0
+    fi
+    return 1
+}
+interface_gateway() { [[ "$1" == ens3 ]] && printf '185.178.195.1\n'; }
+interface_mac() { printf 'c4:37:72:33:6c:7f\n'; }
+
+[[ "$(interface_network_for_ip ens3 185.178.195.170/32)" == "185.178.195.0/24" ]]
+[[ "$(interface_network_for_ip ens3 45.90.10.20/32)" == "45.90.10.20/32" ]]
+
+# 3. discover_existing_extra_state skips warp and never collides with existing table 5201/prio 15201
+state="$root/discovered"
+discover_existing_extra_state ens3 185.178.195.105 "$state"
+[[ "$DISCOVERED_EXTRA_COUNT" == 3 ]]
+[[ "$DISCOVERED_SKIPPED_COUNT" == 0 ]]
+! grep -q 'warp' "$state"
+grep -q '^ens3|.*|185.178.195.170/32|185.178.195.1|185.178.195.0/24|5201|15201$' "$state"
+grep -q '^ens3|.*|45.90.10.20/32|185.178.195.1|45.90.10.20/32|5202|15202$' "$state"
+grep -q '^ens3|.*|185.178.195.160/32|185.178.195.1|185.178.195.0/24|5203|15203$' "$state"
+
+# 4. Unit orders Before=haproxy.service docker.service and boot script restores missing static /32
+unit="$root/unit"
+runner="$root/runner"
+render_source_route_unit "$unit"
+grep -q '^Before=haproxy.service docker.service$' "$unit"
+printf 'ens3|185.178.195.170/32|185.178.195.1\n' > "$MANAGED_STATIC_IP_FILE"
+printf 'ens3|c4:37:72:33:6c:7f|501|185.178.195.170/32|185.178.195.1|185.178.195.0/24|5201|15201\n' > "$MANAGED_ROUTE_STATE_FILE"
+render_source_route_script "$runner"
+bash -n "$runner"
+grep -q 'ensure_static_ips' "$runner"
+events="$root/events"
+ip_present=0
+ip() {
+    if [[ "${1:-}" == link && "${2:-}" == show ]]; then
+        return 0
+    elif [[ "${1:-}" == -4 && "${2:-}" == address && ( "${3:-}" == replace || "${3:-}" == add ) ]]; then
+        printf 'addr-add:%s\n' "$4" >> "$events"
+        ip_present=1
+        return 0
+    elif [[ "${1:-}" == -4 && "${2:-}" == -o && "${3:-}" == address && "${4:-}" == show ]]; then
+        printf '2: ens3 inet 185.178.195.105/24 scope global ens3\n'
+        (( ip_present == 1 )) && printf '2: ens3 inet 185.178.195.170/32 scope global ens3\n'
+        return 0
+    elif [[ "${1:-}" == -4 && "${2:-}" == route && "${3:-}" == show ]]; then
+        return 0
+    elif [[ "${1:-}" == -4 && "${2:-}" == route && ( "${3:-}" == replace || "${3:-}" == flush ) ]]; then
+        return 0
+    elif [[ "${1:-}" == -4 && "${2:-}" == rule && "${3:-}" == del ]]; then
+        return 1
+    elif [[ "${1:-}" == -4 && "${2:-}" == rule ]]; then
+        return 0
+    fi
+    return 1
+}
+sleep() { :; }
+( set +e; set +o pipefail; source "$runner" )
+grep -qx 'addr-add:185.178.195.170/32' "$events"
+
+# 5. add_static_additional_ips normalizes /24 -> /32, rejects primary, rolls back unreachable IP, persists verified
+rm -f "$MANAGED_STATIC_IP_FILE" "$MANAGED_ROUTE_STATE_FILE" "$events"
+live_ips="$root/live_ips"
+printf '185.178.195.105/24\n' > "$live_ips"
+require_root() { :; }
+require_commands() { :; }
+primary_interface() { printf 'ens3\n'; }
+primary_ipv4() { printf '185.178.195.105\n'; }
+main_route_healthy() { return 0; }
+write_multiwan_sysctl() { return 0; }
+install_source_route_manager() { cp "$1" "$MANAGED_ROUTE_STATE_FILE"; }
+print_result_table() { return 0; }
+systemctl() { return 0; }
+bound_public_ip() {
+    case "$1" in
+        185.178.195.170) printf '185.178.195.170\n' ;;
+        *) return 1 ;;
+    esac
+}
+ip() {
+    if [[ "${1:-}" == link && "${2:-}" == show ]]; then
+        [[ "${4:-}" == ens3 ]]
+    elif [[ "${1:-}" == -4 && "${2:-}" == -o && "${3:-}" == address && "${4:-}" == show ]]; then
+        while read -r cidr; do
+            [[ -n "$cidr" ]] && printf '2: ens3 inet %s scope global ens3\n' "$cidr"
+        done < "$live_ips"
+    elif [[ "${1:-}" == -4 && "${2:-}" == address && ( "${3:-}" == add || "${3:-}" == replace ) ]]; then
+        printf '%s\n' "$4" >> "$live_ips"
+        printf 'add:%s\n' "$4" >> "$events"
+    elif [[ "${1:-}" == -4 && "${2:-}" == address && "${3:-}" == del ]]; then
+        grep -Fvx "$4" "$live_ips" > "$live_ips.tmp" || true
+        mv "$live_ips.tmp" "$live_ips"
+        printf 'del:%s\n' "$4" >> "$events"
+    elif [[ "${1:-}" == -4 && "${2:-}" == rule && "${3:-}" == del ]]; then
+        return 1
+    elif [[ "${1:-}" == -4 && "${2:-}" == rule ]]; then
+        return 0
+    elif [[ "${1:-}" == -4 && "${2:-}" == route ]]; then
+        return 0
+    fi
+}
+add_static_additional_ips "185.178.195.105,185.178.195.170/24" "185.178.195.199"
+grep -qx 'ens3|185.178.195.170/32|185.178.195.1' "$MANAGED_STATIC_IP_FILE"
+! grep -q '185.178.195.199' "$MANAGED_STATIC_IP_FILE"
+! grep -q '185.178.195.105' "$MANAGED_STATIC_IP_FILE"
+grep -qx 'del:185.178.195.199/32' "$events"
+grep -qx '185.178.195.170/32' "$live_ips"
+! grep -qx '185.178.195.199/32' "$live_ips"
+
+# 6. remove_static_additional_ips refuses primary and cleanly removes saved /32
+remove_static_additional_ips 185.178.195.170
+[[ ! -e "$MANAGED_STATIC_IP_FILE" ]]
+[[ ! -e "$MANAGED_ROUTE_STATE_FILE" ]]
+! grep -qx '185.178.195.170/32' "$live_ips"
+grep -qx '185.178.195.105/24' "$live_ips"
+'''
+        env = os.environ.copy()
+        env["KTO_TEST_PYTHON"] = sys.executable.replace("\\", "/")
+        result = subprocess.run(
+            [bash, "-lc", harness],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -4382,7 +4548,7 @@ grep -Fqx 'ufw allow 8443/tcp comment kto-haproxy' "$events"
             optimize.index('progress_step "Проверяю HAProxy firewall" opt_haproxy_firewall_final_check'),
             optimize.index('progress_step "Подключаю AntiScanner" opt_antiscanner'),
         )
-        self.assertIn('KTO_HAPROXY_FIREWALL_BUILD="v367"', KTO)
+        self.assertIn('KTO_HAPROXY_FIREWALL_BUILD="v368"', KTO)
         self.assertIn('After=network-online.target ufw.service haproxy.service antiscanner-update.service', KTO)
         self.assertIn('failed to restore HAProxy UFW rules', KTO)
 
