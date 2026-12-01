@@ -313,8 +313,8 @@ class TransactionReturnRootTests(unittest.TestCase):
 
 class KtoIntegrationReturnRootTests(unittest.TestCase):
     def test_menu_cli_wrapper_and_build_sync(self):
-        self.assertIn('SCRIPT_BUILD="v366"', KTO)
-        self.assertEqual(rr.RETURN_ROOT_BUILD, "v366")
+        self.assertIn('SCRIPT_BUILD="v367"', KTO)
+        self.assertEqual(rr.RETURN_ROOT_BUILD, "v367")
         main_body = function_body(KTO, "main")
         self.assertLess(
             main_body.index("return-root|restore-root|root-restore|fix-root|root)"),

@@ -89,15 +89,15 @@ printf '%s\\n' "${{#SUDO[@]}}" "${{SUDO[*]}}" "$lookups"
                 self.assertEqual(result.stdout.splitlines(), expected)
 
     def test_build_markers_stay_in_sync(self):
-        self.assertIn('SCRIPT_BUILD="v366"', KTO)
-        self.assertIn('PUSH_BUILD="v366"', PUSH)
-        self.assertIn('COLLECTOR_BUILD = "v366"', COLLECTOR)
-        self.assertIn('MOBILE443_BUILD="v366"', MOBILE443)
-        self.assertIn('ADDITIONAL_IP_BUILD="v366"', ADDITIONAL_IPS)
-        self.assertIn('REMNA_EGRESS_BUILD="v366"', REMNA_EGRESS)
-        self.assertIn('HAPROXY_BANDWIDTH_BUILD="v366"', HAPROXY_BANDWIDTH)
-        self.assertIn('HAPROXY_GUARD_BUILD="v366"', HAPROXY_GUARD)
-        self.assertIn('DPI_PREFLIGHT_BUILD = "v366"', DPI_PREFLIGHT)
+        self.assertIn('SCRIPT_BUILD="v367"', KTO)
+        self.assertIn('PUSH_BUILD="v367"', PUSH)
+        self.assertIn('COLLECTOR_BUILD = "v367"', COLLECTOR)
+        self.assertIn('MOBILE443_BUILD="v367"', MOBILE443)
+        self.assertIn('ADDITIONAL_IP_BUILD="v367"', ADDITIONAL_IPS)
+        self.assertIn('REMNA_EGRESS_BUILD="v367"', REMNA_EGRESS)
+        self.assertIn('HAPROXY_BANDWIDTH_BUILD="v367"', HAPROXY_BANDWIDTH)
+        self.assertIn('HAPROXY_GUARD_BUILD="v367"', HAPROXY_GUARD)
+        self.assertIn('DPI_PREFLIGHT_BUILD = "v367"', DPI_PREFLIGHT)
 
     def test_runtime_temp_and_storage_preflight_protect_root_disk(self):
         runtime = function_body(KTO, "prepare_runtime_tmpdir")
@@ -3089,7 +3089,8 @@ format_duration() { printf '0 сек\n'; }
 
 : > "$events"
 optimize_system > "$output"
-grep -Fqx 'steps=9' "$events"
+grep -Fqx 'steps=10' "$events"
+grep -Fq 'step=Настраиваю Torrent Guard' "$events"
 ! grep -Fq 'Настраиваю root SSH' "$events"
 ! grep -Fq 'Настраиваю Fail2ban' "$events"
 grep -Fq 'SSH сохранён без изменений (текущий порт: 2222/tcp)' "$output"
@@ -3098,6 +3099,7 @@ MACHINE_MODE=whitelist
 : > "$events"
 optimize_system > "$output"
 grep -Fqx 'steps=11' "$events"
+! grep -Fq 'step=Настраиваю Torrent Guard' "$events"
 grep -Fq 'Настраиваю root SSH' "$events"
 grep -Fq 'Настраиваю Fail2ban' "$events"
 grep -Fq 'Подключение: ssh -p 2222 root@IP' "$output"
@@ -4380,7 +4382,7 @@ grep -Fqx 'ufw allow 8443/tcp comment kto-haproxy' "$events"
             optimize.index('progress_step "Проверяю HAProxy firewall" opt_haproxy_firewall_final_check'),
             optimize.index('progress_step "Подключаю AntiScanner" opt_antiscanner'),
         )
-        self.assertIn('KTO_HAPROXY_FIREWALL_BUILD="v366"', KTO)
+        self.assertIn('KTO_HAPROXY_FIREWALL_BUILD="v367"', KTO)
         self.assertIn('After=network-online.target ufw.service haproxy.service antiscanner-update.service', KTO)
         self.assertIn('failed to restore HAProxy UFW rules', KTO)
 

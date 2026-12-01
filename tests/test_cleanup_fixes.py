@@ -41,11 +41,11 @@ def run_kto_bash(snippet: str, *, timeout: int = 30) -> subprocess.CompletedProc
 
 
 class CleanupFixesTests(unittest.TestCase):
-    def test_version_pinned_and_build_v366_synced(self):
+    def test_version_pinned_and_build_v367_synced(self):
         self.assertIn('SCRIPT_VERSION="1.4.8.8"', KTO)
         self.assertNotIn("1.4.8.10", KTO)
-        self.assertIn('SCRIPT_BUILD="v366"', KTO)
-        self.assertIn('KTO_HAPROXY_FIREWALL_BUILD="v366"', KTO)
+        self.assertIn('SCRIPT_BUILD="v367"', KTO)
+        self.assertIn('KTO_HAPROXY_FIREWALL_BUILD="v367"', KTO)
         self.assertNotIn("v349", KTO)
         self.assertNotIn("v360", KTO)
 
@@ -424,6 +424,91 @@ ent=$(awk -v version="7.3.7-x64v3-xanmod1" '
 ' "$cfg")
 [[ "$sub" == "gnulinux-advanced-abc123" ]]
 [[ "$ent" == "gnulinux-7.3.7-x64v3-xanmod1-advanced-abc123" ]]
+'''
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    @unittest.skipUnless(BASH, "bash is unavailable")
+    def test_v367_gomemlimit_zram_docker_python_fallback_and_auto_torrent_guard(self):
+        self.assertIn("- GOMEMLIMIT=${gomemlimit}", KTO)
+        self.assertIn("configure_docker_log_rotation || true", KTO)
+        res = run_kto_bash(
+            r'''
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+SUDO=()
+LOG_FILE="$root/kto.log"
+REMNA_DIR="$root/remna"
+DOCKER_DAEMON_JSON="$root/daemon.json"
+TORRENT_GUARD_PREFIX="$root/tg-prefix"
+TORRENT_GUARD_CONFIG="$root/tg.json"
+TORRENT_GUARD_CLI="$root/tg-cli"
+mkdir -p "$REMNA_DIR"
+python3() { "$KTO_TEST_PYTHON" "$@"; }
+
+# 1. recommended_gomemlimit scales across RAM tiers
+memory_total_mb() { echo 2048; };  [[ "$(recommended_gomemlimit)" == "1280MiB" ]]
+memory_total_mb() { echo 4096; };  [[ "$(recommended_gomemlimit)" == "2560MiB" ]]
+memory_total_mb() { echo 8192; };  [[ "$(recommended_gomemlimit)" == "5GiB" ]]
+memory_total_mb() { echo 12288; }; [[ "$(recommended_gomemlimit)" == "7GiB" ]]
+memory_total_mb() { echo 16384; }; [[ "$(recommended_gomemlimit)" == "10GiB" ]]
+memory_total_mb() { echo 32768; }; [[ "$(recommended_gomemlimit)" == "14GiB" ]]
+
+# 2. zram_recommended covers up to 16 GiB when swap=0 and skips when swap>0 or >16 GiB
+zram_active() { return 1; }
+swap_total_mb() { echo 0; }
+memory_total_mb() { echo 12288; }; zram_recommended
+memory_total_mb() { echo 16384; }; zram_recommended
+memory_total_mb() { echo 24576; }; ! zram_recommended
+swap_total_mb() { echo 512; }
+memory_total_mb() { echo 8192; }; ! zram_recommended
+
+# 3. configure_remna_gomemlimit inserts GOMEMLIMIT idempotently into existing compose
+MACHINE_MODE="node"
+memory_total_mb() { echo 12288; }
+command_exists() { [[ "$1" == python3 ]]; }
+cat > "$REMNA_DIR/docker-compose.yml" <<'EOF'
+services:
+  remnanode:
+    image: remnawave/node:2.8.0
+    environment:
+      - NODE_PORT=1488
+      - SECRET_KEY="abc"
+EOF
+configure_remna_gomemlimit
+grep -Fq '      - GOMEMLIMIT=7GiB' "$REMNA_DIR/docker-compose.yml"
+# Second run must not duplicate
+configure_remna_gomemlimit
+[[ "$(grep -c 'GOMEMLIMIT' "$REMNA_DIR/docker-compose.yml")" == "1" ]]
+
+# 4. configure_docker_log_rotation merges existing daemon.json via python3 when jq is missing
+printf '{"bip":"172.26.0.1/16"}\n' > "$DOCKER_DAEMON_JSON"
+command_exists() { [[ "$1" == docker || "$1" == python3 ]]; }
+systemctl() { :; }
+configure_docker_log_rotation
+grep -Fq '"bip": "172.26.0.1/16"' "$DOCKER_DAEMON_JSON"
+grep -Fq '"max-size": "20m"' "$DOCKER_DAEMON_JSON"
+grep -Fq '"max-file": "3"' "$DOCKER_DAEMON_JSON"
+
+# 5. opt_torrent_guard runs only in non-GCloud node mode with kernel/enforce
+tg_calls="$root/tg-calls.log"
+google_cloud_detected() { return 1; }
+torrent_guard_v3_active() { return 1; }
+install_asset_file() {
+    printf '#!/usr/bin/env bash\nprintf "ARGS: %%s\\n" "$*" >> "%s"\n' "$tg_calls" > "$2"
+}
+MACHINE_MODE="whitelist"
+opt_torrent_guard
+[[ ! -s "$tg_calls" ]]
+
+MACHINE_MODE="node"
+google_cloud_detected() { return 0; }
+opt_torrent_guard
+[[ ! -s "$tg_calls" ]]
+
+google_cloud_detected() { return 1; }
+opt_torrent_guard
+grep -Fq -- '--engine kernel --mode enforce --ttl 600' "$tg_calls"
 '''
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)

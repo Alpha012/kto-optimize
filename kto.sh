@@ -7,7 +7,7 @@ IFS=$'\n\t'
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 KTO_RAW_BASE="${KTO_RAW_BASE:-https://raw.githubusercontent.com/Alpha012/kto-optimize/main}"
 SCRIPT_VERSION="1.4.8.8"
-SCRIPT_BUILD="v366"
+SCRIPT_BUILD="v367"
 NODE_PORT="${KTO_NODE_PORT:-1488}"
 PANEL_IP="${KTO_PANEL_IP:-64.188.91.72}"
 WARP_INSTALL_URL="${KTO_WARP_INSTALL_URL:-https://raw.githubusercontent.com/tagashi666/vps-warp/main/warp_install.sh}"
@@ -4232,6 +4232,7 @@ ensure_docker() {
     fi
 
     cmd "${SUDO[@]}" systemctl enable --now docker || true
+    configure_docker_log_rotation || true
 }
 
 ensure_remna_api_config() {
@@ -4661,7 +4662,7 @@ configure_docker_log_rotation() {
 
     local tmp backup
     tmp="$(mktemp)"
-    cmd "${SUDO[@]}" mkdir -p /etc/docker
+    cmd "${SUDO[@]}" mkdir -p "$(dirname "$DOCKER_DAEMON_JSON")"
 
     if "${SUDO[@]}" test -s "$DOCKER_DAEMON_JSON" 2>/dev/null && command_exists jq && "${SUDO[@]}" jq -e . "$DOCKER_DAEMON_JSON" >/dev/null 2>&1; then
         if ! "${SUDO[@]}" jq '. + {"log-driver":"json-file"} | ."log-opts" = ((."log-opts" // {}) + {"max-size":"20m","max-file":"3"})' "$DOCKER_DAEMON_JSON" > "$tmp" 2>> "$LOG_FILE"; then
@@ -4669,9 +4670,30 @@ configure_docker_log_rotation() {
             echo "Docker log rotation skipped: jq merge failed" >> "$LOG_FILE"
             return 0
         fi
+    elif "${SUDO[@]}" test -s "$DOCKER_DAEMON_JSON" 2>/dev/null && command_exists python3; then
+        if ! "${SUDO[@]}" python3 - "$DOCKER_DAEMON_JSON" > "$tmp" 2>> "$LOG_FILE" <<'PY'
+import json, sys
+from pathlib import Path
+data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+if not isinstance(data, dict):
+    raise ValueError("daemon.json root must be an object")
+data["log-driver"] = "json-file"
+opts = data.get("log-opts")
+if not isinstance(opts, dict):
+    opts = {}
+opts["max-size"] = "20m"
+opts["max-file"] = "3"
+data["log-opts"] = opts
+print(json.dumps(data, indent=2))
+PY
+        then
+            rm -f "$tmp"
+            echo "Docker log rotation skipped: python3 merge failed" >> "$LOG_FILE"
+            return 0
+        fi
     elif "${SUDO[@]}" test -f "$DOCKER_DAEMON_JSON" 2>/dev/null && ! command_exists jq; then
         rm -f "$tmp"
-        echo "Docker log rotation skipped: jq not installed and daemon.json exists" >> "$LOG_FILE"
+        echo "Docker log rotation skipped: jq and python3 not installed and daemon.json exists" >> "$LOG_FILE"
         return 0
     else
         cat > "$tmp" <<'EOF'
@@ -4924,6 +4946,74 @@ clean_disk_now() {
     fi
 }
 
+recommended_gomemlimit() {
+    local mem_mb
+    mem_mb="$(memory_total_mb)"
+    [[ "$mem_mb" =~ ^[0-9]+$ ]] || mem_mb=0
+    if (( mem_mb >= 24576 )); then
+        printf '14GiB\n'
+    elif (( mem_mb >= 15360 )); then
+        printf '10GiB\n'
+    elif (( mem_mb >= 10240 )); then
+        printf '7GiB\n'
+    elif (( mem_mb >= 6144 )); then
+        printf '5GiB\n'
+    elif (( mem_mb >= 3072 )); then
+        printf '2560MiB\n'
+    else
+        printf '1280MiB\n'
+    fi
+}
+
+configure_remna_gomemlimit() {
+    local compose_file="${REMNA_DIR}/docker-compose.yml" limit
+    [[ "$MACHINE_MODE" == "node" ]] || return 0
+    "${SUDO[@]}" test -s "$compose_file" 2>/dev/null || return 0
+    command_exists python3 || return 0
+    if "${SUDO[@]}" grep -q 'GOMEMLIMIT' "$compose_file" 2>/dev/null; then
+        return 0
+    fi
+    limit="$(recommended_gomemlimit)"
+    "${SUDO[@]}" python3 - "$compose_file" "$limit" >> "$LOG_FILE" 2>&1 <<'PY' || true
+import re, shutil, sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+limit = sys.argv[2]
+txt = p.read_text(encoding="utf-8")
+if "GOMEMLIMIT" in txt:
+    raise SystemExit(0)
+
+shutil.copy2(p, p.with_suffix(".yml.kto-backup-gomemlimit"))
+lines = txt.splitlines(keepends=True)
+out = []
+inserted = False
+for i, ln in enumerate(lines):
+    out.append(ln)
+    if not inserted and re.match(r"^\s+environment:\s*$", ln):
+        nxt = lines[i + 1] if i + 1 < len(lines) else "      - X=1\n"
+        m = re.match(r"^(\s+)(-\s+)?", nxt)
+        indent = m.group(1) if m else "      "
+        if m and m.group(2):
+            out.append(f"{indent}- GOMEMLIMIT={limit}\n")
+        else:
+            out.append(f"{indent}GOMEMLIMIT: {limit}\n")
+        inserted = True
+
+if not inserted:
+    out = []
+    for ln in lines:
+        out.append(ln)
+        if not inserted and re.match(r"^(\s+)image:\s*remnawave/node", ln):
+            ind = re.match(r"^(\s+)", ln).group(1)
+            out.append(f"{ind}environment:\n{ind}  - GOMEMLIMIT={limit}\n")
+            inserted = True
+
+if inserted:
+    p.write_text("".join(out), encoding="utf-8")
+PY
+}
+
 opt_memory_guard() {
     local swappiness=10
 
@@ -4948,6 +5038,7 @@ EOF
     else
         cmd "${SUDO[@]}" sysctl --system || true
     fi
+    configure_remna_gomemlimit || true
 }
 
 configure_xanmod_repository() {
@@ -5731,6 +5822,7 @@ system_check_reset() {
     SYSTEM_CHECK_NEEDS_ZRAM=0
     SYSTEM_CHECK_NEEDS_STORAGE=0
     SYSTEM_CHECK_NEEDS_MEMORY_GUARD=0
+    SYSTEM_CHECK_NEEDS_TORRENT_GUARD=0
 }
 
 system_check_badge() {
@@ -5846,7 +5938,7 @@ zram_recommended() {
     local total swap
     total="$(memory_total_mb)"
     swap="$(swap_total_mb)"
-    (( total > 0 && total < 4096 && swap == 0 )) || return 1
+    (( total > 0 && total <= 16384 && swap == 0 )) || return 1
     ! zram_active
 }
 
@@ -6064,7 +6156,7 @@ ensure_haproxy_firewall_guard() {
     [[ -n "$listener_ports" ]] || return 0
 
     if "${SUDO[@]}" test -x "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null &&
-        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v366"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
+        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v367"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
         manager_current=1
     fi
     if "${SUDO[@]}" test -s "$HAPROXY_FIREWALL_UNIT" 2>/dev/null &&
@@ -6077,7 +6169,7 @@ ensure_haproxy_firewall_guard() {
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-KTO_HAPROXY_FIREWALL_BUILD="v366"
+KTO_HAPROXY_FIREWALL_BUILD="v367"
 CONFIG="${KTO_HAPROXY_CONFIG:-/etc/haproxy/haproxy.cfg}"
 
 command -v ufw >/dev/null 2>&1 || exit 0
@@ -6554,6 +6646,15 @@ system_check_memory() {
         SYSTEM_CHECK_NEEDS_MEMORY_GUARD=1
         system_check_row miss "memory guard" "нет $MEMORY_GUARD_SYSCTL_CONF"
     fi
+
+    if [[ "$MACHINE_MODE" == "node" ]] && "${SUDO[@]}" test -s "${REMNA_DIR}/docker-compose.yml" 2>/dev/null; then
+        if "${SUDO[@]}" grep -q 'GOMEMLIMIT' "${REMNA_DIR}/docker-compose.yml" 2>/dev/null; then
+            system_check_row ok "remnanode GOMEMLIMIT" "задан в docker-compose.yml"
+        else
+            SYSTEM_CHECK_NEEDS_MEMORY_GUARD=1
+            system_check_row miss "remnanode GOMEMLIMIT" "нет в docker-compose.yml (рекомендую $(recommended_gomemlimit))"
+        fi
+    fi
 }
 
 system_check_storage() {
@@ -6882,6 +6983,81 @@ system_check_fail2ban() {
     fi
 }
 
+torrent_guard_v3_active() {
+    "${SUDO[@]}" systemctl is-active --quiet kto-torrent-guard.service 2>/dev/null &&
+        "${SUDO[@]}" test -s "$TORRENT_GUARD_CONFIG" 2>/dev/null &&
+        "${SUDO[@]}" grep -Eq '"engine"[[:space:]]*:[[:space:]]*"(kernel|hybrid)"' "$TORRENT_GUARD_CONFIG" 2>/dev/null &&
+        "${SUDO[@]}" grep -Eq '"mode"[[:space:]]*:[[:space:]]*"enforce"' "$TORRENT_GUARD_CONFIG" 2>/dev/null
+}
+
+opt_torrent_guard() {
+    local tmp_dir installer rc=0
+    local -a opts=(--engine kernel --mode enforce --ttl 600)
+
+    if [[ "$MACHINE_MODE" != "node" ]] || google_cloud_detected; then
+        echo "torrent guard skipped: only enabled automatically for non-GCloud node mode" >> "$LOG_FILE"
+        return 0
+    fi
+    if torrent_guard_v3_active; then
+        echo "torrent guard already active (v3 enforce)" >> "$LOG_FILE"
+        return 0
+    fi
+
+    # Clean up legacy v1/v2 or partial install before clean v3 kernel install (never touches Xray/SSH/UFW/Docker).
+    if "${SUDO[@]}" test -e "$TORRENT_GUARD_PREFIX" 2>/dev/null ||
+        "${SUDO[@]}" test -e "$TORRENT_GUARD_CONFIG" 2>/dev/null ||
+        "${SUDO[@]}" test -e "$TORRENT_GUARD_CLI" 2>/dev/null; then
+        if "${SUDO[@]}" test -x "$TORRENT_GUARD_CLI" 2>/dev/null; then
+            "${SUDO[@]}" "$TORRENT_GUARD_CLI" uninstall >> "$LOG_FILE" 2>&1 || true
+        fi
+        "${SUDO[@]}" systemctl disable --now kto-torrent-guard.service >> "$LOG_FILE" 2>&1 || true
+        "${SUDO[@]}" rm -rf "$TORRENT_GUARD_PREFIX" "$TORRENT_GUARD_CONFIG" "$TORRENT_GUARD_CLI" \
+            /etc/systemd/system/kto-torrent-guard.service \
+            /etc/systemd/system/kto-torrent-capture@.service >> "$LOG_FILE" 2>&1 || true
+        "${SUDO[@]}" systemctl daemon-reload >> "$LOG_FILE" 2>&1 || true
+        if command_exists nft; then
+            "${SUDO[@]}" nft delete table inet kto_torrent_guard >> "$LOG_FILE" 2>&1 || true
+        fi
+    fi
+
+    tmp_dir="$(mktemp -d)" || return 0
+    installer="${tmp_dir}/install-torrent-guard.sh"
+    if ! install_asset_file scripts/install-torrent-guard.sh "$installer" 0644 bounded >> "$LOG_FILE" 2>&1; then
+        rm -rf -- "$tmp_dir"
+        warn "Torrent Guard: не удалось загрузить установщик; пропускаю."
+        return 0
+    fi
+    if [[ -n "${SCRIPT_DIR:-}" && -f "${SCRIPT_DIR}/scripts/kto-torrent-guard.py" ]]; then
+        opts+=(--local-guard "${SCRIPT_DIR}/scripts/kto-torrent-guard.py")
+    fi
+    if (( ${#SUDO[@]} > 0 )); then
+        "${SUDO[@]}" env "KTO_RAW_BASE=${KTO_RAW_BASE:-}" bash "$installer" "${opts[@]}" </dev/null >> "$LOG_FILE" 2>&1 || rc=$?
+    else
+        env "KTO_RAW_BASE=${KTO_RAW_BASE:-}" bash "$installer" "${opts[@]}" </dev/null >> "$LOG_FILE" 2>&1 || rc=$?
+    fi
+    rm -rf -- "$tmp_dir"
+    if (( rc != 0 )); then
+        warn "Torrent Guard не установился (exit=${rc}); смотри ${LOG_FILE}"
+    fi
+    return 0
+}
+
+system_check_torrent_guard() {
+    if [[ "$MACHINE_MODE" != "node" ]] || google_cloud_detected; then
+        system_check_row skip "torrent guard" "автоматически только для обычных выходных нод"
+        return 0
+    fi
+    if torrent_guard_v3_active; then
+        system_check_row ok "torrent guard" "v3 kernel/enforce активен"
+    elif "${SUDO[@]}" systemctl is-active --quiet kto-torrent-guard.service 2>/dev/null; then
+        SYSTEM_CHECK_NEEDS_TORRENT_GUARD=1
+        system_check_row miss "torrent guard" "устаревшая версия или observe; обновлю до v3 kernel/enforce"
+    else
+        SYSTEM_CHECK_NEEDS_TORRENT_GUARD=1
+        system_check_row miss "torrent guard" "не установлен (v3 kernel/enforce)"
+    fi
+}
+
 system_check_apply_missing() {
     local ssh_port="$1"
     local steps=0 started_at duration
@@ -6899,6 +7075,7 @@ system_check_apply_missing() {
     (( SYSTEM_CHECK_NEEDS_ANTISCANNER == 1 )) && steps=$(( steps + 1 ))
     (( SYSTEM_CHECK_NEEDS_STORAGE == 1 )) && steps=$(( steps + 1 ))
     (( SYSTEM_CHECK_NEEDS_MEMORY_GUARD == 1 )) && steps=$(( steps + 1 ))
+    (( SYSTEM_CHECK_NEEDS_TORRENT_GUARD == 1 )) && steps=$(( steps + 1 ))
 
     if (( steps == 0 )); then
         ok "Недостающих действий нет."
@@ -6926,6 +7103,7 @@ system_check_apply_missing() {
     fi
     opt_haproxy_firewall_final_check
     (( SYSTEM_CHECK_NEEDS_ANTISCANNER == 1 )) && progress_step "Подключаю AntiScanner" opt_antiscanner
+    (( SYSTEM_CHECK_NEEDS_TORRENT_GUARD == 1 )) && progress_step "Настраиваю Torrent Guard" opt_torrent_guard
 
     echo
     duration=$(( $(date +%s) - started_at ))
@@ -6970,6 +7148,7 @@ system_check() {
     system_check_firewall "$ssh_port"
     system_check_antiscanner
     system_check_fail2ban
+    system_check_torrent_guard
 
     echo
     echo -e "${BOLD}${PURPLE}[ ВЫВОД ]${NC}"
@@ -6985,7 +7164,7 @@ system_check() {
     if (( SYSTEM_CHECK_MISSING > 0 )); then
         warn "Найдено блоков к исправлению: ${SYSTEM_CHECK_MISSING}"
     elif (( SYSTEM_CHECK_NEEDS_ZRAM == 1 )); then
-        warn "Критичных недостающих блоков нет, но для маленькой VPS рекомендую ZRAM."
+        warn "Критичных недостающих блоков нет, но для VPS без swap рекомендую ZRAM."
     fi
     if (( SYSTEM_CHECK_WARNINGS > 0 )); then
         warn "Предупреждений: ${SYSTEM_CHECK_WARNINGS}"
@@ -7050,6 +7229,9 @@ optimize_system() {
     if ! managed_ssh_changes_enabled; then
         steps=$(( steps - 2 ))
     fi
+    if [[ "$MACHINE_MODE" == "node" ]] && ! google_cloud_detected; then
+        steps=$(( steps + 1 ))
+    fi
 
     export NEEDRESTART_MODE=a
     export NEEDRESTART_SUSPEND=1
@@ -7071,6 +7253,9 @@ optimize_system() {
     fi
     progress_step "Проверяю HAProxy firewall" opt_haproxy_firewall_final_check
     progress_step "Подключаю AntiScanner" opt_antiscanner
+    if [[ "$MACHINE_MODE" == "node" ]] && ! google_cloud_detected; then
+        progress_step "Настраиваю Torrent Guard" opt_torrent_guard
+    fi
 
     echo
     duration=$(( $(date +%s) - started_at ))
@@ -7091,13 +7276,14 @@ optimize_system() {
 }
 
 do_install_remnawave_node() {
-    local secret escaped
+    local secret escaped gomemlimit
     secret="$1"
     if [[ -z "$secret" ]]; then
         fail "SECRET_KEY не может быть пустым"
         exit 1
     fi
     escaped="$(escape_yaml_secret "$secret")"
+    gomemlimit="$(recommended_gomemlimit)"
 
     ensure_docker
 
@@ -7128,6 +7314,7 @@ services:
     environment:
       - NODE_PORT=${NODE_PORT}
       - SECRET_KEY="${escaped}"
+      - GOMEMLIMIT=${gomemlimit}
 EOF
     else
         write_root_file "$REMNA_DIR/docker-compose.yml" <<EOF
@@ -7152,6 +7339,7 @@ services:
     environment:
       - NODE_PORT=${NODE_PORT}
       - SECRET_KEY="${escaped}"
+      - GOMEMLIMIT=${gomemlimit}
 EOF
     fi
 
