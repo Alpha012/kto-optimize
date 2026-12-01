@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Switch SSH port and enforce root key-only login using the built-in kto public key."""
+"""Enforce key-only SSH login (all users) with the built-in kto fleet key and optional SSH port change."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ import tempfile
 import time
 
 
-SSH_PORT_KEY_BUILD = "v363"
+SSH_PORT_KEY_BUILD = "v364"
 
 SSHD_CONFIG = Path("/etc/ssh/sshd_config")
 SSHD_CONFIG_D = Path("/etc/ssh/sshd_config.d")
@@ -44,7 +44,8 @@ KEY_TYPE_RE = re.compile(
     r"^(?:ssh-(?:rsa|ed25519|dss)|ecdsa-sha2-nistp(?:256|384|521)|"
     r"sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)$"
 )
-BLOCKED_SHELLS = ("/nologin", "/false")
+BLOCKED_SHELLS = ("/nologin", "/false", "/sync", "/halt", "/shutdown", "/poweroff")
+INVALID_HOME_DIRS = ("", "/", "/nonexistent", "/dev/null")
 DEFAULT_PORT_MIN = 20000
 DEFAULT_PORT_MAX = 29999
 
@@ -91,10 +92,14 @@ def atomic_write(path: Path, data: bytes, mode: int = 0o600) -> None:
                 os.unlink(tmp_name)
 
 
-def safe_chown_root(path: Path) -> None:
+def safe_chown(path: Path, uid: int, gid: int) -> None:
     if hasattr(os, "chown"):
         with contextlib.suppress(OSError):
-            os.chown(path, 0, 0)
+            os.chown(path, uid, gid)
+
+
+def safe_chown_root(path: Path) -> None:
+    safe_chown(path, 0, 0)
 
 
 def validate_port(raw: str | int, *, allow_22: bool = True) -> int:
@@ -200,16 +205,24 @@ def merge_authorized_keys(base_key: str, extra_sources: list[str]) -> tuple[str,
     return "\n".join(kept) + "\n", len(kept), unwrapped
 
 
-def render_managed_config(port: int, *, include_kbd_interactive: bool) -> str:
+def render_managed_config(
+    port: int,
+    *,
+    include_kbd_interactive: bool,
+    include_challenge_response: bool = False,
+) -> str:
     lines = [
-        "# Managed by kto. Root login is key-only; password authentication stays disabled.",
+        "# Managed by kto. Key-only SSH for all users; password authentication is disabled.",
         f"Port {port}",
         "PermitRootLogin prohibit-password",
         "PubkeyAuthentication yes",
         "PasswordAuthentication no",
+        "PermitEmptyPasswords no",
     ]
     if include_kbd_interactive:
         lines.append("KbdInteractiveAuthentication no")
+    elif include_challenge_response:
+        lines.append("ChallengeResponseAuthentication no")
     return "\n".join(lines) + "\n"
 
 
@@ -263,8 +276,9 @@ def neutralize_conflicting_directives(
     comment_ports: bool = True,
     fix_acl: bool = True,
     clear_auth_methods: bool = True,
+    disable_password_overrides: bool = True,
 ) -> tuple[str, bool]:
-    """Comment out competing Port directives and unblock root in ACLs / AuthenticationMethods."""
+    """Comment out competing Port/password directives and unblock root in ACLs / AuthenticationMethods."""
     changed = False
     out_lines: list[str] = []
     for line in text.splitlines(keepends=True):
@@ -277,8 +291,27 @@ def neutralize_conflicting_directives(
         tokens = stripped.split()
         key = tokens[0].lower()
         values = tokens[1:]
+        first_val = values[0].lower() if values else ""
 
         if comment_ports and key == "port":
+            changed = True
+            out_lines.append(f"{leading}# Disabled by kto ssh-port-key: {stripped}{eol}")
+            continue
+        if disable_password_overrides and key in (
+            "passwordauthentication",
+            "kbdinteractiveauthentication",
+            "challengeresponseauthentication",
+            "permitemptypasswords",
+        ):
+            if first_val != "no":
+                changed = True
+                out_lines.append(f"{leading}# Disabled by kto ssh-port-key: {stripped}{eol}")
+                continue
+        if disable_password_overrides and key == "permitrootlogin" and first_val == "yes":
+            changed = True
+            out_lines.append(f"{leading}# Disabled by kto ssh-port-key: {stripped}{eol}")
+            continue
+        if disable_password_overrides and key == "pubkeyauthentication" and first_val == "no":
             changed = True
             out_lines.append(f"{leading}# Disabled by kto ssh-port-key: {stripped}{eol}")
             continue
@@ -315,11 +348,20 @@ def parse_sshd_effective(output: str) -> dict[str, list[str]]:
     return result
 
 
-def get_effective_root_config(runner: Runner, sshd_bin: str, config_path: Path) -> dict[str, list[str]]:
+def get_effective_user_config(
+    runner: Runner,
+    sshd_bin: str,
+    config_path: Path,
+    username: str,
+) -> dict[str, list[str]]:
     proc = runner.run(
-        [sshd_bin, "-T", "-f", str(config_path), "-C", "user=root,host=localhost,addr=127.0.0.1"]
+        [sshd_bin, "-T", "-f", str(config_path), "-C", f"user={username},host=localhost,addr=127.0.0.1"]
     )
     return parse_sshd_effective(proc.stdout)
+
+
+def get_effective_root_config(runner: Runner, sshd_bin: str, config_path: Path) -> dict[str, list[str]]:
+    return get_effective_user_config(runner, sshd_bin, config_path, "root")
 
 
 def root_is_blocked_by_acl(effective: dict[str, list[str]]) -> list[str]:
@@ -351,8 +393,29 @@ def verify_effective_key_only(effective: dict[str, list[str]], expected_port: in
         problems.append("pubkeyauthentication != yes")
     if "no" not in effective.get("passwordauthentication", []):
         problems.append("passwordauthentication != no")
+    if "kbdinteractiveauthentication" in effective and "no" not in effective["kbdinteractiveauthentication"]:
+        problems.append("kbdinteractiveauthentication != no")
+    if "challengeresponseauthentication" in effective and "no" not in effective["challengeresponseauthentication"]:
+        problems.append("challengeresponseauthentication != no")
+    if "permitemptypasswords" in effective and "no" not in effective["permitemptypasswords"]:
+        problems.append("permitemptypasswords != no")
     for acl in root_is_blocked_by_acl(effective):
         problems.append(f"root заблокирован директивой {acl}")
+    return problems
+
+
+def verify_effective_user_key_only(effective: dict[str, list[str]], username: str) -> list[str]:
+    problems: list[str] = []
+    if "yes" not in effective.get("pubkeyauthentication", []):
+        problems.append(f"{username}: pubkeyauthentication != yes")
+    if "no" not in effective.get("passwordauthentication", []):
+        problems.append(f"{username}: passwordauthentication != no")
+    if "kbdinteractiveauthentication" in effective and "no" not in effective["kbdinteractiveauthentication"]:
+        problems.append(f"{username}: kbdinteractiveauthentication != no")
+    if "challengeresponseauthentication" in effective and "no" not in effective["challengeresponseauthentication"]:
+        problems.append(f"{username}: challengeresponseauthentication != no")
+    if "permitemptypasswords" in effective and "no" not in effective["permitemptypasswords"]:
+        problems.append(f"{username}: permitemptypasswords != no")
     return problems
 
 
@@ -459,6 +522,31 @@ def collect_existing_key_sources(caller_user: str) -> list[str]:
     return sources
 
 
+def discover_interactive_users() -> list[tuple[str, int, int, Path]]:
+    """Return real interactive non-root users (1000 <= uid < 65534, login shell, existing home dir)."""
+    if pwd is None:
+        return []
+    users: list[tuple[str, int, int, Path]] = []
+    seen_names: set[str] = set()
+    for entry in sorted(pwd.getpwall(), key=lambda e: (e.pw_uid, e.pw_name)):
+        if not (1000 <= entry.pw_uid < 65534):
+            continue
+        if entry.pw_name in seen_names:
+            continue
+        shell = (entry.pw_shell or "").strip()
+        if not shell or any(shell.endswith(bad) for bad in BLOCKED_SHELLS):
+            continue
+        home_str = (entry.pw_dir or "").strip()
+        if home_str in INVALID_HOME_DIRS:
+            continue
+        home = Path(home_str)
+        if not home.is_dir():
+            continue
+        seen_names.add(entry.pw_name)
+        users.append((entry.pw_name, entry.pw_uid, entry.pw_gid, home))
+    return users
+
+
 def install_root_keys(runner: Runner, base_key: str, caller_user: str) -> tuple[int, int]:
     merged, count, unwrapped = merge_authorized_keys(base_key, collect_existing_key_sources(caller_user))
     ROOT_SSH_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -470,6 +558,54 @@ def install_root_keys(runner: Runner, base_key: str, caller_user: str) -> tuple[
     if shutil.which("ssh-keygen"):
         runner.run(["ssh-keygen", "-lf", str(ROOT_AUTH_KEYS)])
     return count, unwrapped
+
+
+def install_user_keys(
+    runner: Runner,
+    base_key: str,
+    username: str,
+    uid: int,
+    gid: int,
+    home: Path,
+    backup_dir: Path,
+) -> tuple[int, int, dict]:
+    """Add base_key to a real interactive user's ~/.ssh/authorized_keys while keeping their own keys."""
+    ssh_dir = home / ".ssh"
+    auth_keys = ssh_dir / "authorized_keys"
+    sources: list[str] = []
+    for kpath in (auth_keys, ssh_dir / "authorized_keys2"):
+        if kpath.is_file():
+            with contextlib.suppress(OSError):
+                sources.append(kpath.read_text(encoding="utf-8", errors="replace"))
+
+    ssh_dir_existed = ssh_dir.exists()
+    orig_bytes = auth_keys.read_bytes() if auth_keys.exists() else None
+    orig_mode = stat.S_IMODE(auth_keys.stat().st_mode) if auth_keys.exists() else 0o600
+    if orig_bytes is not None:
+        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", username)
+        atomic_write(backup_dir / f"user-{safe_name}-authorized_keys", orig_bytes)
+
+    rollback_rec = {
+        "username": username,
+        "uid": uid,
+        "gid": gid,
+        "ssh_dir": ssh_dir,
+        "auth_keys": auth_keys,
+        "ssh_dir_existed": ssh_dir_existed,
+        "orig_bytes": orig_bytes,
+        "orig_mode": orig_mode,
+    }
+
+    merged, count, unwrapped = merge_authorized_keys(base_key, sources)
+    ssh_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(ssh_dir, 0o700)
+    safe_chown(ssh_dir, uid, gid)
+    atomic_write(auth_keys, merged.encode("utf-8"), 0o600)
+    safe_chown(auth_keys, uid, gid)
+
+    if shutil.which("ssh-keygen"):
+        runner.run(["ssh-keygen", "-lf", str(auth_keys)])
+    return count, unwrapped, rollback_rec
 
 
 def detect_current_port(runner: Runner, sshd_bin: str) -> int:
@@ -603,6 +739,7 @@ def configure_ssh_port_key(
     requested_port: int | None = None,
     use_random: bool = False,
     keep_port: bool = False,
+    all_users: bool = True,
     exclude_ports: set[int] | None = None,
 ) -> dict:
     if not base_key.strip():
@@ -610,7 +747,10 @@ def configure_ssh_port_key(
 
     with operation_lock():
         print("==========================================", flush=True)
-        print("     SSH: СМЕНА ПОРТА + ВХОД ПО КЛЮЧУ     ", flush=True)
+        if keep_port and requested_port is None and not use_random:
+            print("    SSH: ТОЛЬКО ПО КЛЮЧУ (БЕЗ ПАРОЛЕЙ)    ", flush=True)
+        else:
+            print("     SSH: СМЕНА ПОРТА + ВХОД ПО КЛЮЧУ     ", flush=True)
         print("==========================================", flush=True)
 
         sshd_bin = ensure_openssh_installed(runner)
@@ -625,7 +765,8 @@ def configure_ssh_port_key(
             exclude_ports=exclude_ports or set(),
         )
 
-        print(f"[1/6] Готовлю бэкап, /run/sshd и host-ключи (порт: {old_port} -> {new_port})...", flush=True)
+        port_note = f"порт: {new_port} (без изменений)" if old_port == new_port else f"порт: {old_port} -> {new_port}"
+        print(f"[1/6] Готовлю бэкап, /run/sshd и host-ключи ({port_note})...", flush=True)
         runtime_notes = ensure_ssh_runtime_and_hostkeys(runner, service)
 
         BACKUPS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -664,21 +805,41 @@ def configure_ssh_port_key(
             atomic_write(backup_dir / "kto-ssh-password.enabled", orig_pw_marker)
 
         modified_extra: dict[Path, tuple[bytes, int]] = {}
+        user_rollbacks: list[dict] = []
+        installed_users: list[str] = []
+        interactive_users = discover_interactive_users() if all_users else []
         ufw_added = False
 
         try:
-            print("[2/6] Устанавливаю вшитый SSH-ключ в /root/.ssh/authorized_keys...", flush=True)
+            target_desc = "root + реальным юзерам" if all_users else "root"
+            print(f"[2/6] Устанавливаю единый SSH-ключ kto ({target_desc})...", flush=True)
             account_notes = ensure_root_login_ready(runner)
             key_count, unwrapped = install_root_keys(runner, base_key, caller_user)
+            installed_users.append("root")
 
-            print(f"[3/6] Пишу конфиг SSH: порт {new_port}/tcp, вход root только по ключу...", flush=True)
+            user_key_counts: dict[str, int] = {"root": key_count}
+            for uname, uid, gid, home in interactive_users:
+                u_count, u_unwrapped, rollback_rec = install_user_keys(
+                    runner, base_key, uname, uid, gid, home, backup_dir
+                )
+                user_rollbacks.append(rollback_rec)
+                installed_users.append(uname)
+                user_key_counts[uname] = u_count
+                unwrapped += u_unwrapped
+
+            print(f"[3/6] Пишу конфиг SSH: порт {new_port}/tcp, вход только по ключу для всех...", flush=True)
             SSHD_CONFIG_D.mkdir(mode=0o755, parents=True, exist_ok=True)
 
             include_kbd = False
+            include_challenge = False
             if SSHD_CONFIG.exists():
                 probe = runner.run([sshd_bin, "-T", "-f", str(SSHD_CONFIG)], check=False)
-                if probe.returncode == 0 and "kbdinteractiveauthentication " in probe.stdout.lower():
-                    include_kbd = True
+                if probe.returncode == 0:
+                    lower_out = probe.stdout.lower()
+                    if "kbdinteractiveauthentication " in lower_out:
+                        include_kbd = True
+                    elif "challengeresponseauthentication " in lower_out:
+                        include_challenge = True
 
             # Remove password-mode drop-ins so they cannot override key-only rules
             if RETURN_ROOT_DROPIN.exists():
@@ -686,7 +847,11 @@ def configure_ssh_port_key(
             if LEGACY_RETURN_ROOT_DROPIN.exists():
                 LEGACY_RETURN_ROOT_DROPIN.unlink(missing_ok=True)
 
-            managed_text = render_managed_config(new_port, include_kbd_interactive=include_kbd)
+            managed_text = render_managed_config(
+                new_port,
+                include_kbd_interactive=include_kbd,
+                include_challenge_response=include_challenge,
+            )
             atomic_write(MANAGED_CONFIG, managed_text.encode("utf-8"), 0o644)
             safe_chown_root(MANAGED_CONFIG)
 
@@ -701,7 +866,7 @@ def configure_ssh_port_key(
             atomic_write(SSHD_CONFIG, new_main.encode("utf-8"), orig_main_mode)
             safe_chown_root(SSHD_CONFIG)
 
-            # Neutralize competing Port / ACL / AuthenticationMethods in other sshd_config.d/*.conf files
+            # Neutralize competing Port / password / ACL / AuthenticationMethods in other sshd_config.d/*.conf files
             for conf_file in sorted(SSHD_CONFIG_D.glob("*.conf")):
                 if conf_file == MANAGED_CONFIG or not conf_file.is_file():
                     continue
@@ -714,13 +879,19 @@ def configure_ssh_port_key(
                     atomic_write(conf_file, fixed.encode("utf-8"), fmode)
                     safe_chown_root(conf_file)
 
-            print("[4/6] Проверяю конфиг через sshd -t и sshd -T...", flush=True)
+            print("[4/6] Проверяю конфиг через sshd -t и sshd -T (root и обычные юзеры)...", flush=True)
             runner.run([sshd_bin, "-t", "-f", str(SSHD_CONFIG)])
             effective = get_effective_root_config(runner, sshd_bin, SSHD_CONFIG)
             problems = verify_effective_key_only(effective, new_port)
+
+            check_users = [uname for uname, *_ in interactive_users] or ["kto-nonroot-check"]
+            for check_user in check_users:
+                user_eff = get_effective_user_config(runner, sshd_bin, SSHD_CONFIG, check_user)
+                problems.extend(verify_effective_user_key_only(user_eff, check_user))
+
             if problems:
                 raise SshPortKeyError(
-                    "Эффективный конфиг sshd не соответствует key-only на новом порту: " + "; ".join(problems)
+                    "Эффективный конфиг sshd не соответствует key-only: " + "; ".join(problems)
                 )
 
             print(f"[5/6] Открываю порт {new_port}/tcp в UFW и перезапускаю {service}...", flush=True)
@@ -773,6 +944,17 @@ def configure_ssh_port_key(
             else:
                 with contextlib.suppress(OSError):
                     atomic_write(ROOT_AUTH_KEYS, orig_keys, 0o600)
+            for rec in reversed(user_rollbacks):
+                if rec["orig_bytes"] is None:
+                    with contextlib.suppress(OSError):
+                        rec["auth_keys"].unlink(missing_ok=True)
+                    if not rec["ssh_dir_existed"]:
+                        with contextlib.suppress(OSError):
+                            rec["ssh_dir"].rmdir()
+                else:
+                    with contextlib.suppress(OSError):
+                        atomic_write(rec["auth_keys"], rec["orig_bytes"], rec["orig_mode"])
+                        safe_chown(rec["auth_keys"], rec["uid"], rec["gid"])
             if orig_port_file is None:
                 with contextlib.suppress(OSError):
                     PORT_FILE.unlink(missing_ok=True)
@@ -800,23 +982,30 @@ def configure_ssh_port_key(
 
         server_ip = detect_server_ip(runner, connection)
         ssh_cmd = f"ssh root@{server_ip}" if new_port == 22 else f"ssh -p {new_port} root@{server_ip}"
+        users_label = ", ".join(installed_users)
+        port_line = f"{new_port}/tcp (без изменений)" if old_port == new_port else f"{new_port}/tcp (было: {old_port}/tcp)"
 
         print("[6/6] Готово!", flush=True)
         print("", flush=True)
         print("==========================================", flush=True)
-        print("    SSH: ПОРТ И ВХОД ПО КЛЮЧУ ГОТОВЫ      ", flush=True)
+        if old_port == new_port:
+            print("    SSH: ТОЛЬКО ПО КЛЮЧУ — ГОТОВО         ", flush=True)
+        else:
+            print("    SSH: ПОРТ И ВХОД ПО КЛЮЧУ ГОТОВЫ      ", flush=True)
         print("==========================================", flush=True)
-        print(f"SSH-порт:    {new_port}/tcp (было: {old_port}/tcp)", flush=True)
+        print(f"SSH-порт:    {port_line}", flush=True)
         print(f"IP сервера:  {server_ip}", flush=True)
-        print("Режим входа: root только по SSH-ключу (пароли отключены)", flush=True)
-        print(f"Ключи root:  {key_count} шт. (вшитый ключ kto установлен)", flush=True)
+        print("Режим входа: только SSH-ключ для всех (пароли отключены)", flush=True)
+        print(f"Юзеры (ключ): {users_label}", flush=True)
+        print(f"Ключи root:  {key_count} шт. (единый ключ kto добавлен, старые сохранены)", flush=True)
         print(f"Команда SSH: {ssh_cmd}", flush=True)
         print(f"Backup:      {backup_dir}", flush=True)
         print("==========================================", flush=True)
 
         summary = runtime_notes + account_notes + [
             f"порт {new_port}/tcp слушается ({service})",
-            "вход по паролю отключён (PermitRootLogin prohibit-password)",
+            "вход по паролю отключён для всех пользователей (PasswordAuthentication no, PermitRootLogin prohibit-password)",
+            f"единый ключ добавлен для: {users_label}",
         ]
         if unwrapped:
             summary.append(f"убрано cloud-init заглушек из ключей: {unwrapped}")
@@ -832,6 +1021,8 @@ def configure_ssh_port_key(
             "ip": server_ip,
             "ssh_cmd": ssh_cmd,
             "key_count": key_count,
+            "users": installed_users,
+            "user_key_counts": user_key_counts,
             "backup": str(backup_dir),
             "summary": summary,
         }
@@ -843,6 +1034,19 @@ def main(argv=None) -> int:
     parser.add_argument("--port", type=int, default=None, help="Указать новый SSH-порт (1024–65535)")
     parser.add_argument("--random", action="store_true", help="Выбрать случайный свободный порт (20000–29999)")
     parser.add_argument("--keep-port", action="store_true", help="Оставить текущий SSH-порт, только поставить ключ")
+    parser.add_argument(
+        "--all-users",
+        dest="all_users",
+        action="store_true",
+        default=True,
+        help="Добавить ключ для root и всех реальных интерактивных юзеров (по умолчанию)",
+    )
+    parser.add_argument(
+        "--root-only",
+        dest="all_users",
+        action="store_false",
+        help="Добавить ключ только для root (пароли всё равно отключаются всем)",
+    )
     parser.add_argument("--base-key", required=True, help="Вшитый публичный SSH-ключ kto")
     parser.add_argument("--connection", default=os.environ.get("SSH_CONNECTION", ""))
     parser.add_argument("--caller-user", default=os.environ.get("SUDO_USER", ""))
@@ -883,6 +1087,7 @@ def main(argv=None) -> int:
             requested_port=requested,
             use_random=args.random,
             keep_port=args.keep_port,
+            all_users=args.all_users,
             exclude_ports=set(args.exclude_port),
         )
     except (SshPortKeyError, OSError, ValueError) as exc:

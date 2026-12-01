@@ -23,8 +23,9 @@ def proc(stdout="", rc=0, stderr=""):
     return subprocess.CompletedProcess([], rc, stdout, stderr)
 
 
-BASE_KEY = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC8Drz6C97zQtb5mA5u6uVWccuWgRAWmfp5pwbQV9kf+L8V+7FrMQ9mmwMbwFKXuopKj95cy Generated-by-Nova"
+BASE_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA+KfaVqpqnjyC1l0zL0tcuJagv2PUvSAcLbLApbMT3O kto-fleet"
 USER_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl user@laptop"
+OTHER_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK9x8p8j3xL9nV3r6p8x2wQ9mZ7vB1cN4kP6tR8yS2aB ubuntu@work"
 
 
 class FakeRunner:
@@ -66,12 +67,17 @@ class FakeRunner:
             ports = ["22"]
 
         has_key_only = "PermitRootLogin prohibit-password" in managed_lines and "PasswordAuthentication no" in managed_lines
+        has_pw_override = any(
+            ln.lower().startswith("passwordauthentication ") and ln.lower().split()[1] != "no"
+            for ln in main_lines + extra_lines
+        )
         lines = [f"port {p}" for p in ports]
         lines.extend([
             f"permitrootlogin {'prohibit-password' if has_key_only else 'yes'}",
-            f"passwordauthentication {'no' if has_key_only else 'yes'}",
+            f"passwordauthentication {'yes' if (not has_key_only or has_pw_override) else 'no'}",
             "pubkeyauthentication yes",
             "kbdinteractiveauthentication no",
+            "permitemptypasswords no",
         ])
         if any(ln.lower().startswith("denyusers") and "root" in ln.lower().split()[1:] for ln in main_lines + extra_lines):
             lines.append("denyusers root")
@@ -93,7 +99,7 @@ class FakeRunner:
         if cmd == "chage":
             return proc()
         if cmd == "ssh-keygen":
-            return proc("2048 SHA256:testkey Generated-by-Nova (RSA)\n")
+            return proc("256 SHA256:UbyOYkgGAgZ5cyLB3z/Qtx83jeOnUMaZ/w2GNHc1res kto-fleet (ED25519)\n")
         if cmd == "sshd":
             cfg = Path(args[args.index("-f") + 1])
             if "-t" in args:
@@ -186,13 +192,31 @@ class PureSshPortKeyTests(unittest.TestCase):
         self.assertTrue(rendered2.startswith(f"Include {managed.as_posix()}\n"))
 
     def test_neutralize_conflicting_directives_comments_ports_and_unblocks_root(self):
-        src = "Port 22\nDenyUsers root guest\nAllowUsers ubuntu\nAuthenticationMethods publickey,password\n"
+        src = (
+            "Port 22\n"
+            "DenyUsers root guest\n"
+            "AllowUsers ubuntu\n"
+            "AuthenticationMethods publickey,password\n"
+            "Match User ubuntu\n"
+            "    PasswordAuthentication yes\n"
+            "    KbdInteractiveAuthentication yes\n"
+            "    ChallengeResponseAuthentication yes\n"
+            "    PermitEmptyPasswords yes\n"
+            "    PubkeyAuthentication no\n"
+            "PermitRootLogin yes\n"
+        )
         fixed, changed = spk.neutralize_conflicting_directives(src)
         self.assertTrue(changed)
         self.assertIn("# Disabled by kto ssh-port-key: Port 22\n", fixed)
         self.assertIn("DenyUsers guest\n", fixed)
         self.assertIn("AllowUsers ubuntu root\n", fixed)
         self.assertIn("# Disabled by kto ssh-port-key: AuthenticationMethods publickey,password\n", fixed)
+        self.assertIn("    # Disabled by kto ssh-port-key: PasswordAuthentication yes\n", fixed)
+        self.assertIn("    # Disabled by kto ssh-port-key: KbdInteractiveAuthentication yes\n", fixed)
+        self.assertIn("    # Disabled by kto ssh-port-key: ChallengeResponseAuthentication yes\n", fixed)
+        self.assertIn("    # Disabled by kto ssh-port-key: PermitEmptyPasswords yes\n", fixed)
+        self.assertIn("    # Disabled by kto ssh-port-key: PubkeyAuthentication no\n", fixed)
+        self.assertIn("# Disabled by kto ssh-port-key: PermitRootLogin yes\n", fixed)
 
 
 class TransactionSshPortKeyTests(unittest.TestCase):
@@ -275,10 +299,15 @@ class TransactionSshPortKeyTests(unittest.TestCase):
         self.assertFalse(self.pw_marker.exists())
         self.assertFalse(self.runner.socket_active)
 
-        # Competing Port 22 and DenyUsers root neutralized
-        self.assertIn("# Disabled by kto ssh-port-key: Port 22", self.sshd_config.read_text(encoding="utf-8"))
-        self.assertIn("# Disabled by kto ssh-port-key: Port 22", self.extra.read_text(encoding="utf-8"))
-        self.assertIn("# Disabled by kto ssh-port-key: DenyUsers root", self.extra.read_text(encoding="utf-8"))
+        # Competing Port 22, PasswordAuthentication yes, PermitRootLogin yes, and DenyUsers root neutralized
+        main_text = self.sshd_config.read_text(encoding="utf-8")
+        extra_text = self.extra.read_text(encoding="utf-8")
+        self.assertIn("# Disabled by kto ssh-port-key: Port 22", main_text)
+        self.assertIn("# Disabled by kto ssh-port-key: PermitRootLogin yes", main_text)
+        self.assertIn("# Disabled by kto ssh-port-key: Port 22", extra_text)
+        self.assertIn("# Disabled by kto ssh-port-key: PasswordAuthentication yes", extra_text)
+        self.assertIn("# Disabled by kto ssh-port-key: DenyUsers root", extra_text)
+        self.assertIn("PermitEmptyPasswords no\n", managed_text)
 
         # Built-in key installed first + cloud-init key unwrapped
         keys_text = self.root_keys.read_text(encoding="utf-8")
@@ -290,6 +319,71 @@ class TransactionSshPortKeyTests(unittest.TestCase):
         cmds = [c[0] for c in self.runner.calls]
         self.assertIn(["ufw", "prepend", "allow", "proto", "tcp", "to", "any", "port", "24422", "comment", "kto-ssh-open"], cmds)
         self.assertIn(["ufw", "--force", "delete", "allow", "22/tcp"], cmds)
+
+    def test_key_only_keeps_port_installs_for_all_real_users_and_rolls_back_users_on_failure(self):
+        ubuntu_home = self.base / "home" / "ubuntu"
+        (ubuntu_home / ".ssh").mkdir(parents=True)
+        ubuntu_keys = ubuntu_home / ".ssh" / "authorized_keys"
+        orig_ubuntu = (OTHER_KEY + "\n").encode("utf-8")
+        ubuntu_keys.write_bytes(orig_ubuntu)
+
+        deploy_home = self.base / "home" / "deploy"
+        deploy_home.mkdir(parents=True)
+        deploy_ssh = deploy_home / ".ssh"
+        deploy_keys = deploy_ssh / "authorized_keys"
+
+        interactive = [
+            ("ubuntu", 1000, 1000, ubuntu_home),
+            ("deploy", 1001, 1001, deploy_home),
+        ]
+        self.sshd_config.write_text(
+            "Include /etc/ssh/sshd_config.d/*.conf\n"
+            "Port 22\n"
+            "Match User ubuntu\n"
+            "    PasswordAuthentication yes\n",
+            encoding="utf-8",
+        )
+
+        with mock.patch.object(spk, "discover_interactive_users", return_value=interactive):
+            info = spk.configure_ssh_port_key(
+                self.runner,
+                base_key=BASE_KEY,
+                connection="85.192.48.122 50000 185.100.10.20 22",
+                keep_port=True,
+                all_users=True,
+            )
+
+        self.assertEqual(info["old_port"], 22)
+        self.assertEqual(info["new_port"], 22)
+        self.assertEqual(info["users"], ["root", "ubuntu", "deploy"])
+        self.assertEqual(info["ssh_cmd"], "ssh root@185.100.10.20")
+
+        # Port 22 must NOT be closed in UFW when keep_port=True on port 22
+        cmds = [c[0] for c in self.runner.calls]
+        self.assertNotIn(["ufw", "--force", "delete", "allow", "22/tcp"], cmds)
+
+        # Match block password override neutralized and sshd -T verified for ubuntu and deploy
+        self.assertIn("# Disabled by kto ssh-port-key: PasswordAuthentication yes", self.sshd_config.read_text(encoding="utf-8"))
+        self.assertTrue(any("-C" in c and "user=ubuntu,host=localhost,addr=127.0.0.1" in c for c in cmds))
+        self.assertTrue(any("-C" in c and "user=deploy,host=localhost,addr=127.0.0.1" in c for c in cmds))
+
+        # ubuntu kept their own key + got fleet key first; deploy got fleet key only (not ubuntu's key)
+        u_lines = ubuntu_keys.read_text(encoding="utf-8").strip().splitlines()
+        self.assertEqual(u_lines, [BASE_KEY, OTHER_KEY])
+        d_lines = deploy_keys.read_text(encoding="utf-8").strip().splitlines()
+        self.assertEqual(d_lines, [BASE_KEY])
+
+        # Now verify rollback restores ubuntu keys and removes newly created deploy .ssh
+        ubuntu_keys.write_bytes(orig_ubuntu)
+        deploy_keys.unlink()
+        deploy_ssh.rmdir()
+        self.runner.fail_listen = True
+        with mock.patch.object(spk, "discover_interactive_users", return_value=interactive):
+            with self.assertRaises(spk.SshPortKeyError):
+                spk.configure_ssh_port_key(self.runner, base_key=BASE_KEY, requested_port=24422, all_users=True)
+        self.assertEqual(ubuntu_keys.read_bytes(), orig_ubuntu)
+        self.assertFalse(deploy_keys.exists())
+        self.assertFalse(deploy_ssh.exists())
 
     def test_failed_listener_rolls_back_everything(self):
         orig_main = self.sshd_config.read_bytes()
@@ -313,20 +407,30 @@ class TransactionSshPortKeyTests(unittest.TestCase):
 
 class KtoIntegrationSshPortKeyTests(unittest.TestCase):
     def test_menu_cli_wrapper_and_build_sync(self):
-        self.assertIn('SCRIPT_BUILD="v363"', KTO)
-        self.assertEqual(spk.SSH_PORT_KEY_BUILD, "v363")
+        self.assertIn('SCRIPT_BUILD="v364"', KTO)
+        self.assertEqual(spk.SSH_PORT_KEY_BUILD, "v364")
+        self.assertIn(f'KTO_ROOT_BASE_PUBLIC_KEY="{BASE_KEY}"', KTO)
+        self.assertNotIn("Generated-by-Nova", KTO)
         main_body = function_body(KTO, "main")
         self.assertLess(
-            main_body.index("ssh-port-key|ssh-key-port|ssh-port|ssh-key|ssh-harden)"),
+            main_body.index("ssh-key-only|key-only|ssh-key|ssh-lock)"),
+            main_body.index("startup_storage_preflight"),
+        )
+        self.assertLess(
+            main_body.index("ssh-port-key|ssh-key-port|ssh-port|ssh-harden)"),
             main_body.index("startup_storage_preflight"),
         )
         settings_body = function_body(KTO, "settings_menu")
         self.assertIn('"SSH: сменить порт + вход по ключу"', settings_body)
         self.assertIn('"ssh-port-key"', settings_body)
+        self.assertIn('"SSH: только ключ всем (офнуть пароли)"', settings_body)
+        self.assertIn('"ssh-key-only"', settings_body)
         wrapper = function_body(KTO, "configure_ssh_port_and_key")
         self.assertIn("scripts/kto-ssh-port-key.py", wrapper)
         self.assertIn("--base-key", wrapper)
         self.assertIn("install_ssh_firewall_guard", wrapper)
+        key_only_wrapper = function_body(KTO, "configure_ssh_key_only")
+        self.assertIn("configure_ssh_port_and_key --keep-port --all-users", key_only_wrapper)
 
     def test_menu_digit_selection_triggers_ssh_port_key(self):
         bash = bash_executable()
@@ -341,14 +445,14 @@ SUDO=()
 BOLD= DIM= PURPLE= GREEN= YELLOW= RED= NC=
 MACHINE_MODE="node"
 NODE_PROFILE="reality"
-configure_ssh_port_and_key() { echo "CALLED:ssh-port-key"; }
+configure_ssh_port_and_key() { local IFS=' '; echo "CALLED:ssh-port-key:$*"; }
 menu
 '''
-        # 8 (Система и SSH) -> 5 (SSH: сменить порт + вход по ключу, pause with x) -> q (back) -> 0 (exit)
+        # 8 (Система и SSH) -> 5 (ssh-port-key, pause x) -> 6 (ssh-key-only, pause x) -> q (back) -> 0 (exit)
         res = subprocess.run(
             [bash, "-c", snippet],
             cwd=ROOT,
-            input=b"85xq0",
+            input=b"85x6xq0",
             capture_output=True,
             timeout=20,
             env=dict(os.environ, KTO_MENU_INTERACTIVE="1"),
@@ -357,7 +461,8 @@ menu
         out = res.stdout.decode("utf-8", errors="replace")
         err = res.stderr.decode("utf-8", errors="replace")
         self.assertEqual(res.returncode, 0, out + err)
-        self.assertIn("CALLED:ssh-port-key", out)
+        self.assertIn("CALLED:ssh-port-key:", out)
+        self.assertIn("CALLED:ssh-port-key:--keep-port --all-users", out)
 
 
 if __name__ == "__main__":

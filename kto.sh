@@ -7,7 +7,7 @@ IFS=$'\n\t'
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 KTO_RAW_BASE="${KTO_RAW_BASE:-https://raw.githubusercontent.com/Alpha012/kto-optimize/main}"
 SCRIPT_VERSION="1.4.8.8"
-SCRIPT_BUILD="v363"
+SCRIPT_BUILD="v364"
 NODE_PORT="${KTO_NODE_PORT:-1488}"
 PANEL_IP="${KTO_PANEL_IP:-64.188.91.72}"
 WARP_INSTALL_URL="${KTO_WARP_INSTALL_URL:-https://raw.githubusercontent.com/tagashi666/vps-warp/main/warp_install.sh}"
@@ -26,7 +26,7 @@ KTO_SSH_FIREWALL_GUARD_UNIT="${KTO_SSH_FIREWALL_GUARD_UNIT:-/etc/systemd/system/
 KTO_SSH_FIREWALL_GUARD_TIMER_UNIT="${KTO_SSH_FIREWALL_GUARD_TIMER_UNIT:-/etc/systemd/system/kto-ssh-firewall-guard.timer}"
 KTO_SSH_FIREWALL_GUARD_SERVICE="${KTO_SSH_FIREWALL_GUARD_SERVICE:-kto-ssh-firewall-guard.service}"
 KTO_SSH_FIREWALL_GUARD_TIMER="${KTO_SSH_FIREWALL_GUARD_TIMER:-kto-ssh-firewall-guard.timer}"
-KTO_ROOT_BASE_PUBLIC_KEY="ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC8Drz6C97zQtb5mA5u6uVWccuWgRAWmfp5pwbQV9kf+L8V+7FrMQ9mmwMbwFKXuopKj95cyv9CyzKXOG20Z7WTaI7zq1YybluzBNTRLEhkLubkjkwJ7bN+NHxet5KT+gZIEtbJ2L4C+eYkHGfG6ucBylX0r6pY5LU0Nm+ym8vEkhT9BHiGQVU4JMDtAENyFYCew8MMLIYy9IeW20OwCK6YrG90YbIokzf8wsq5invYTAqdjytqneP5GAopAZUwkp7jIhg69xhG+WTD2h8fgZs9pSkGvKJLBxn80reJ/jQdXJulfoFeb7jCh5CyLfkluev+xh+kvkRgZklM5XruWOln Generated-by-Nova"
+KTO_ROOT_BASE_PUBLIC_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA+KfaVqpqnjyC1l0zL0tcuJagv2PUvSAcLbLApbMT3O kto-fleet"
 XANMOD_PACKAGE="${KTO_XANMOD_PACKAGE:-linux-xanmod-x64v3}"
 XANMOD_KEY_URL="${KTO_XANMOD_KEY_URL:-https://dl.xanmod.org/archive.key}"
 XANMOD_REPO_URL="${KTO_XANMOD_REPO_URL:-https://deb.xanmod.org}"
@@ -1639,6 +1639,7 @@ settings_menu() {
             "SSH: включить пароль root (ключи сохранить)"
             "Возвращение root"
             "SSH: сменить порт + вход по ключу"
+            "SSH: только ключ всем (офнуть пароли)"
         )
         actions=(
             "system-check"
@@ -1646,6 +1647,7 @@ settings_menu() {
             "ssh-password"
             "return-root"
             "ssh-port-key"
+            "ssh-key-only"
         )
         if [[ "$MACHINE_MODE" == "panel" ]]; then
             labels+=("Удалить HAProxy / Nginx / Docker")
@@ -1677,6 +1679,10 @@ settings_menu() {
                 ;;
             ssh-port-key)
                 configure_ssh_port_and_key || true
+                menu_pause
+                ;;
+            ssh-key-only)
+                configure_ssh_key_only || true
                 menu_pause
                 ;;
             server-cleanup)
@@ -6054,7 +6060,7 @@ ensure_haproxy_firewall_guard() {
     [[ -n "$listener_ports" ]] || return 0
 
     if "${SUDO[@]}" test -x "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null &&
-        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v363"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
+        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v364"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
         manager_current=1
     fi
     if "${SUDO[@]}" test -s "$HAPROXY_FIREWALL_UNIT" 2>/dev/null &&
@@ -6067,7 +6073,7 @@ ensure_haproxy_firewall_guard() {
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-KTO_HAPROXY_FIREWALL_BUILD="v363"
+KTO_HAPROXY_FIREWALL_BUILD="v364"
 CONFIG="${KTO_HAPROXY_CONFIG:-/etc/haproxy/haproxy.cfg}"
 
 command -v ufw >/dev/null 2>&1 || exit 0
@@ -14816,6 +14822,23 @@ configure_ssh_port_and_key() {
     install_ssh_firewall_guard || true
 }
 
+configure_ssh_key_only() {
+    local has_port_arg=0 arg
+    for arg in "$@"; do
+        case "$arg" in
+            --port|--port=*|--random|random|auto|[0-9]*)
+                has_port_arg=1
+                break
+                ;;
+        esac
+    done
+    if (( has_port_arg )); then
+        configure_ssh_port_and_key --all-users "$@"
+    else
+        configure_ssh_port_and_key --keep-port --all-users "$@"
+    fi
+}
+
 mobile443_lte_ports_from_routes() {
     local routes_file="$1"
     awk -F '\t' '$1 ~ /^[0-9]+$/ && $1 >= 1 && $1 <= 65535 { print $1 }' "$routes_file" 2>/dev/null |
@@ -16953,7 +16976,14 @@ main() {
             return_root_access "$@"
             return
             ;;
-        ssh-port-key|ssh-key-port|ssh-port|ssh-key|ssh-harden)
+        ssh-key-only|key-only|ssh-key|ssh-lock)
+            init_log
+            ensure_utf8_locale
+            shift
+            configure_ssh_key_only "$@"
+            return
+            ;;
+        ssh-port-key|ssh-key-port|ssh-port|ssh-harden)
             init_log
             ensure_utf8_locale
             shift

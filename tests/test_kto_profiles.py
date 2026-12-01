@@ -89,15 +89,15 @@ printf '%s\\n' "${{#SUDO[@]}}" "${{SUDO[*]}}" "$lookups"
                 self.assertEqual(result.stdout.splitlines(), expected)
 
     def test_build_markers_stay_in_sync(self):
-        self.assertIn('SCRIPT_BUILD="v363"', KTO)
-        self.assertIn('PUSH_BUILD="v363"', PUSH)
-        self.assertIn('COLLECTOR_BUILD = "v363"', COLLECTOR)
-        self.assertIn('MOBILE443_BUILD="v363"', MOBILE443)
-        self.assertIn('ADDITIONAL_IP_BUILD="v363"', ADDITIONAL_IPS)
-        self.assertIn('REMNA_EGRESS_BUILD="v363"', REMNA_EGRESS)
-        self.assertIn('HAPROXY_BANDWIDTH_BUILD="v363"', HAPROXY_BANDWIDTH)
-        self.assertIn('HAPROXY_GUARD_BUILD="v363"', HAPROXY_GUARD)
-        self.assertIn('DPI_PREFLIGHT_BUILD = "v363"', DPI_PREFLIGHT)
+        self.assertIn('SCRIPT_BUILD="v364"', KTO)
+        self.assertIn('PUSH_BUILD="v364"', PUSH)
+        self.assertIn('COLLECTOR_BUILD = "v364"', COLLECTOR)
+        self.assertIn('MOBILE443_BUILD="v364"', MOBILE443)
+        self.assertIn('ADDITIONAL_IP_BUILD="v364"', ADDITIONAL_IPS)
+        self.assertIn('REMNA_EGRESS_BUILD="v364"', REMNA_EGRESS)
+        self.assertIn('HAPROXY_BANDWIDTH_BUILD="v364"', HAPROXY_BANDWIDTH)
+        self.assertIn('HAPROXY_GUARD_BUILD="v364"', HAPROXY_GUARD)
+        self.assertIn('DPI_PREFLIGHT_BUILD = "v364"', DPI_PREFLIGHT)
 
     def test_runtime_temp_and_storage_preflight_protect_root_disk(self):
         runtime = function_body(KTO, "prepare_runtime_tmpdir")
@@ -2978,7 +2978,7 @@ NODE_PROFILE=hysteria2
 
         self.assertIn('KTO_SSH_PORT_MIN="${KTO_SSH_PORT_MIN:-20000}"', KTO)
         self.assertIn('KTO_SSH_PORT_MAX="${KTO_SSH_PORT_MAX:-29999}"', KTO)
-        self.assertIn('KTO_ROOT_BASE_PUBLIC_KEY="ssh-rsa AAAAB3NzaC1yc2E', KTO)
+        self.assertIn('KTO_ROOT_BASE_PUBLIC_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA+KfaVqpqnjyC1l0zL0tcuJagv2PUvSAcLbLApbMT3O kto-fleet"', KTO)
         self.assertIn('marker="$(managed_ssh_port || true)"', choose_port)
         self.assertIn('RANDOM * 32768 + RANDOM', choose_port)
         self.assertIn('/root/.ssh/authorized_keys', merge_keys)
@@ -4380,7 +4380,7 @@ grep -Fqx 'ufw allow 8443/tcp comment kto-haproxy' "$events"
             optimize.index('progress_step "Проверяю HAProxy firewall" opt_haproxy_firewall_final_check'),
             optimize.index('progress_step "Подключаю AntiScanner" opt_antiscanner'),
         )
-        self.assertIn('KTO_HAPROXY_FIREWALL_BUILD="v363"', KTO)
+        self.assertIn('KTO_HAPROXY_FIREWALL_BUILD="v364"', KTO)
         self.assertIn('After=network-online.target ufw.service haproxy.service antiscanner-update.service', KTO)
         self.assertIn('failed to restore HAProxy UFW rules', KTO)
 
