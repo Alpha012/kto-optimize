@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-HAPROXY_BANDWIDTH_BUILD="v368"
+HAPROXY_BANDWIDTH_BUILD="v369"
 LIMITS_CONFIG="${KTO_HAPROXY_BANDWIDTH_CONFIG:-/etc/kto-haproxy-bandwidth.conf}"
 HAPROXY_CONFIG="${KTO_HAPROXY_CONFIG:-/etc/haproxy/haproxy.cfg}"
 STATE_FILE="${KTO_HAPROXY_BANDWIDTH_STATE:-/run/kto-haproxy-bandwidth.state}"
@@ -232,13 +232,13 @@ current_root_qdisc() {
 
 root_qdisc_is_ours() {
     local interface="$1" kind handle
-    IFS=$'\t' read -r kind handle < <(current_root_qdisc "$interface")
+    IFS=$'\t' read -r kind handle < <(current_root_qdisc "$interface") || true
     [[ "$kind" == "htb" && "$handle" == "${ROOT_MAJOR}:" ]]
 }
 
 root_qdisc_is_replaceable() {
     local interface="$1" kind handle
-    IFS=$'\t' read -r kind handle < <(current_root_qdisc "$interface")
+    IFS=$'\t' read -r kind handle < <(current_root_qdisc "$interface") || true
     if [[ "$kind" == "htb" && "$handle" == "${ROOT_MAJOR}:" ]]; then
         return 0
     fi
@@ -259,7 +259,7 @@ restore_root_qdisc() {
     case "$original_kind" in
         ""|none|noqueue) return 0 ;;
         mq|fq|fq_codel|pfifo_fast)
-            IFS=$'\t' read -r current_kind current_handle < <(current_root_qdisc "$interface")
+            IFS=$'\t' read -r current_kind current_handle < <(current_root_qdisc "$interface") || true
             [[ "$current_kind" == "$original_kind" ]] && return 0
             tc qdisc replace dev "$interface" root "$original_kind" >> "$LOG_FILE" 2>&1 || \
                 warn "Не удалось вернуть ${original_kind} на ${interface}; интерфейс оставлен с системным qdisc"
@@ -335,7 +335,7 @@ setup_ifb_shaper() {
 
 setup_egress_root() {
     local interface="$1" state_file="$2" original_kind original_handle capacity_burst
-    IFS=$'\t' read -r original_kind original_handle < <(current_root_qdisc "$interface")
+    IFS=$'\t' read -r original_kind original_handle < <(current_root_qdisc "$interface") || true
     [[ -n "$original_kind" ]] || original_kind=none
     capacity_burst="$(burst_bytes_for_rate "$SHAPER_CAPACITY_MBIT")"
 

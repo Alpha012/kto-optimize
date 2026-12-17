@@ -7,7 +7,7 @@ IFS=$'\n\t'
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 KTO_RAW_BASE="${KTO_RAW_BASE:-https://raw.githubusercontent.com/Alpha012/kto-optimize/main}"
 SCRIPT_VERSION="1.4.8.8"
-SCRIPT_BUILD="v368"
+SCRIPT_BUILD="v369"
 NODE_PORT="${KTO_NODE_PORT:-1488}"
 PANEL_IP="${KTO_PANEL_IP:-64.188.91.72}"
 WARP_INSTALL_URL="${KTO_WARP_INSTALL_URL:-https://raw.githubusercontent.com/tagashi666/vps-warp/main/warp_install.sh}"
@@ -70,10 +70,14 @@ ANTISCANNER_SCRIPT="/usr/local/bin/update-antiscanner.sh"
 ANTISCANNER_URL="https://gist.githubusercontent.com/sngvy/07cee7ac810c9d222fbebddff8c1d1b8/raw/blacklist.txt"
 ANTISCANNER_CACHE_FILE="${KTO_ANTISCANNER_CACHE_FILE:-/var/lib/kto/antiscanner.list}"
 ANTISCANNER_LOG_FILE="${KTO_ANTISCANNER_LOG_FILE:-/var/log/antiscanner_update.log}"
+ANTISCANNER_NFT_FILE="${KTO_ANTISCANNER_NFT_FILE:-/etc/nftables.d/kto-antiscanner.nft}"
+ANTISCANNER_NFT_UNIT="${KTO_ANTISCANNER_NFT_UNIT:-/etc/systemd/system/kto-antiscanner-nft.service}"
+ANTISCANNER_NFT_SERVICE="${KTO_ANTISCANNER_NFT_SERVICE:-kto-antiscanner-nft.service}"
 ZRAM_SETUP_SCRIPT="/usr/local/sbin/kto-zram-setup"
 ZRAM_SERVICE="kto-zram.service"
 ZRAM_PERCENT="${KTO_ZRAM_PERCENT:-50}"
 ZRAM_MAX_MB="${KTO_ZRAM_MAX_MB:-2048}"
+KTO_SWAPFILE="${KTO_SWAPFILE:-/swapfile}"
 STORAGE_GUARD_JOURNAL_CONF="/etc/systemd/journald.conf.d/99-kto-storage.conf"
 KTO_LOGROTATE_CONF="/etc/logrotate.d/kto"
 KTO_RUNTIME_TMPDIR="${KTO_RUNTIME_TMPDIR:-/run/kto-tmp}"
@@ -85,6 +89,9 @@ KTO_CONNTRACK_MODPROBE_CONF="/etc/modprobe.d/99-kto-nf-conntrack.conf"
 KTO_LIMITS_CONF="/etc/security/limits.d/99-kto-limits.conf"
 KTO_SYSTEMD_LIMITS_CONF="/etc/systemd/system.conf.d/99-kto-limits.conf"
 KTO_USER_LIMITS_CONF="/etc/systemd/user.conf.d/99-kto-limits.conf"
+KTO_NIC_TUNE_SCRIPT="${KTO_NIC_TUNE_SCRIPT:-/usr/local/sbin/kto-nic-tune.sh}"
+KTO_NIC_TUNE_UNIT="${KTO_NIC_TUNE_UNIT:-/etc/systemd/system/kto-nic-tune.service}"
+KTO_NIC_TUNE_SERVICE="${KTO_NIC_TUNE_SERVICE:-kto-nic-tune.service}"
 HAPROXY_RESERVED_PORTS_SYSCTL_CONF="/etc/sysctl.d/99-z-kto-haproxy-ports.conf"
 HAPROXY_CONFIG_FILE="${KTO_HAPROXY_CONFIG:-/etc/haproxy/haproxy.cfg}"
 HAPROXY_BACKUP_DIR="${KTO_HAPROXY_BACKUP_DIR:-/var/backups/kto-haproxy}"
@@ -92,6 +99,9 @@ HAPROXY_BACKUP_KEEP="${KTO_HAPROXY_BACKUP_KEEP:-30}"
 HAPROXY_FIREWALL_MANAGER="${KTO_HAPROXY_FIREWALL_MANAGER:-/usr/local/sbin/kto-haproxy-firewall}"
 HAPROXY_FIREWALL_UNIT="${KTO_HAPROXY_FIREWALL_UNIT:-/etc/systemd/system/kto-haproxy-firewall.service}"
 HAPROXY_FIREWALL_SERVICE="${KTO_HAPROXY_FIREWALL_SERVICE:-kto-haproxy-firewall.service}"
+HAPROXY_FASTPATH_SCRIPT="${KTO_HAPROXY_FASTPATH_SCRIPT:-/usr/local/sbin/kto-haproxy-fastpath.sh}"
+HAPROXY_FASTPATH_UNIT="${KTO_HAPROXY_FASTPATH_UNIT:-/etc/systemd/system/kto-haproxy-fastpath.service}"
+HAPROXY_FASTPATH_SERVICE="${KTO_HAPROXY_FASTPATH_SERVICE:-kto-haproxy-fastpath.service}"
 HAPROXY_BANDWIDTH_MANAGER="${KTO_HAPROXY_BANDWIDTH_MANAGER:-/usr/local/sbin/kto-haproxy-bandwidth}"
 HAPROXY_BANDWIDTH_CONFIG="${KTO_HAPROXY_BANDWIDTH_CONFIG:-/etc/kto-haproxy-bandwidth.conf}"
 HAPROXY_BANDWIDTH_UNIT="${KTO_HAPROXY_BANDWIDTH_UNIT:-/etc/systemd/system/kto-haproxy-bandwidth.service}"
@@ -277,10 +287,12 @@ emergency_storage_cleanup() {
 
     "${SUDO[@]}" find /var/lib/apt/lists -mindepth 1 -maxdepth 1 \
         -exec rm -rf -- {} + >/dev/null 2>&1 || true
-    "${SUDO[@]}" find /tmp -xdev -mindepth 1 -mtime +2 \
-        -exec rm -rf -- {} + >/dev/null 2>&1 || true
-    "${SUDO[@]}" find /var/tmp -xdev -mindepth 1 -mtime +7 \
-        -exec rm -rf -- {} + >/dev/null 2>&1 || true
+    "${SUDO[@]}" find /tmp -xdev -mindepth 1 -maxdepth 1 \
+        ! -name 'systemd-private-*' ! -name '.*' ! -name 'ssh-*' ! -name 'kto-tune.log' \
+        -mtime +2 -exec rm -rf -- {} + >/dev/null 2>&1 || true
+    "${SUDO[@]}" find /var/tmp -xdev -mindepth 1 -maxdepth 1 \
+        ! -name 'systemd-private-*' ! -name '.*' \
+        -mtime +7 -exec rm -rf -- {} + >/dev/null 2>&1 || true
     "${SUDO[@]}" find /var/log -xdev -type f -size +50M \
         ! -path '/var/log/journal/*' -exec truncate -s 0 {} + >/dev/null 2>&1 || true
     "${SUDO[@]}" find /var/lib/docker/containers -xdev -type f -name '*-json.log' \
@@ -1118,11 +1130,17 @@ command_exists() {
 write_root_file_mode() {
     local mode="$1"
     local path="$2"
-    local tmp
+    local tmp rc
     tmp="$(mktemp)"
     cat > "$tmp"
-    "${SUDO[@]}" install -m "$mode" "$tmp" "$path" >> "$LOG_FILE" 2>&1
-    rm -f "$tmp"
+    if "${SUDO[@]}" install -m "$mode" "$tmp" "$path" >> "$LOG_FILE" 2>&1; then
+        rm -f "$tmp"
+        return 0
+    else
+        rc=$?
+        rm -f "$tmp"
+        return "$rc"
+    fi
 }
 
 write_root_file() {
@@ -1158,6 +1176,15 @@ write_root_file_mode_if_changed() {
 write_root_file_if_changed() {
     local path="$1"
     write_root_file_mode_if_changed 0644 "$path"
+}
+
+run_sysctl_locked() {
+    local lock_file="${KTO_SYSCTL_LOCK_FILE:-/run/lock/kto-sysctl.lock}"
+    if command_exists flock && "${SUDO[@]}" mkdir -p "$(dirname "$lock_file")" >/dev/null 2>&1; then
+        cmd "${SUDO[@]}" flock -w 30 "$lock_file" sysctl "$@"
+    else
+        cmd "${SUDO[@]}" sysctl "$@"
+    fi
 }
 
 install_asset_file() {
@@ -1280,7 +1307,7 @@ EOF
     migrate_superseded_log "$(legacy_path log-tmp)" || true
 
     if (( changed == 1 )); then
-        cmd "${SUDO[@]}" sysctl --system || true
+        run_sysctl_locked --system || true
         cmd "${SUDO[@]}" systemctl daemon-reload || true
     fi
 }
@@ -1829,16 +1856,19 @@ apt_install_quiet() {
     fi
 
     wait_for_apt_locks || true
-    # sudo may strip this setting unless it is passed to env explicitly.
+    # sudo may strip these settings unless they are passed to env explicitly.
     if [[ -n "${NEEDRESTART_MODE:-}" ]]; then
         restart_env+=("NEEDRESTART_MODE=$NEEDRESTART_MODE")
     fi
+    if [[ -n "${NEEDRESTART_SUSPEND:-}" ]]; then
+        restart_env+=("NEEDRESTART_SUSPEND=$NEEDRESTART_SUSPEND")
+    fi
     "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive \
-        "${restart_env[@]}" \
+        ${restart_env[@]+"${restart_env[@]}"} \
         apt-get -o DPkg::Lock::Timeout=600 install -y \
         -o Dpkg::Options::="--force-confdef" \
         -o Dpkg::Options::="--force-confold" \
-        "${missing[@]}" >> "$LOG_FILE" 2>&1
+        ${missing[@]+"${missing[@]}"} >> "$LOG_FILE" 2>&1
 }
 
 apt_install_with_update_if_missing() {
@@ -4262,8 +4292,9 @@ install_antiscanner() {
     managed_ssh_changes_enabled || manage_ssh=0
 
     apt_install_quiet curl ufw cron util-linux python3 || true
+    apt_install_quiet nftables || true
     if package_installed iptables-persistent; then
-        cmd "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get purge -y iptables-persistent || true
+        cmd "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 purge -y iptables-persistent || true
     fi
     cmd "${SUDO[@]}" systemctl enable --now cron || true
     if (( manage_ssh == 1 )) &&
@@ -4278,20 +4309,33 @@ set -Eeuo pipefail
 URL="${ANTISCANNER_URL}"
 TEMP_FILE="\$(mktemp)"
 TRUSTED_FILE="\$(mktemp)"
+NFT_TMP="\$(mktemp)"
 LOG="${ANTISCANNER_LOG_FILE}"
 LOCK_FILE="${KTO_UFW_LOCK_FILE}"
 SSH_GUARD="${KTO_SSH_FIREWALL_GUARD}"
 MANAGE_SSH="${manage_ssh}"
 CACHE_FILE="${ANTISCANNER_CACHE_FILE}"
+NFT_FILE="\${KTO_ANTISCANNER_NFT_FILE:-${ANTISCANNER_NFT_FILE}}"
+BACKEND="\${KTO_ANTISCANNER_BACKEND:-auto}"
 UFW_RULES_DIR="\${KTO_ANTISCANNER_UFW_DIR:-/etc/ufw}"
 UFW_LOCKED=0
 
 cleanup() {
-    rm -f "\$TEMP_FILE" "\$TRUSTED_FILE"
+    rm -f "\$TEMP_FILE" "\$TRUSTED_FILE" "\$NFT_TMP"
 }
 trap cleanup EXIT
 
-if ! command -v ufw >/dev/null 2>&1; then
+USE_NFT=0
+if [[ "\$BACKEND" == "nft" ]] || { [[ "\$BACKEND" == "auto" ]] && command -v nft >/dev/null 2>&1; }; then
+    if command -v nft >/dev/null 2>&1; then
+        USE_NFT=1
+    elif [[ "\$BACKEND" == "nft" ]]; then
+        echo "\$(date '+%Y-%m-%d %H:%M:%S') [ERROR] nft not found" >> "\$LOG"
+        exit 1
+    fi
+fi
+
+if (( USE_NFT == 0 )) && ! command -v ufw >/dev/null 2>&1; then
     echo "\$(date '+%Y-%m-%d %H:%M:%S') [ERROR] ufw not found" >> "\$LOG"
     exit 1
 fi
@@ -4371,10 +4415,10 @@ prioritize_managed_ssh() {
     [[ -r '${KTO_SSH_PORT_FILE}' ]] || return 1
     [[ "\$SSH_PORT" =~ ^[0-9]+\$ ]] && (( 10#\$SSH_PORT >= 1 && 10#\$SSH_PORT <= 65535 )) || return 1
     mapfile -t rules < <(global_ssh_rule_numbers)
-    if printf '%s\n' "\${rules[@]}" | grep -qx '1'; then
+    if printf '%s\n' \${rules[@]+"\${rules[@]}"} | grep -qx '1'; then
         return 0
     fi
-    for number in "\${rules[@]}"; do
+    for number in \${rules[@]+"\${rules[@]}"}; do
         [[ "\$number" =~ ^[0-9]+\$ ]] || continue
         ufw --force delete "\$number" >/dev/null 2>&1 || true
     done
@@ -4383,13 +4427,84 @@ prioritize_managed_ssh() {
             ufw allow proto tcp to any port "\$SSH_PORT" comment 'kto-ssh-open' >/dev/null 2>&1 || return 1
     fi
     mapfile -t rules < <(global_ssh_rule_numbers)
-    printf '%s\n' "\${rules[@]}" | grep -qx '1'
+    printf '%s\n' \${rules[@]+"\${rules[@]}"} | grep -qx '1'
 }
 
-if (( MANAGE_SSH == 1 )); then
-    SSH_PORT="\$(awk 'NR == 1 {print \$1; exit}' '${KTO_SSH_PORT_FILE}' 2>/dev/null || true)"
-    [[ "\$SSH_PORT" =~ ^[0-9]+\$ ]] || SSH_PORT="\$(sshd -T 2>/dev/null | awk '/^port / {print \$2; exit}' || true)"
-    SSH_PORT="\${SSH_PORT:-22}"
+strip_legacy_ufw_antiscanner_rules() {
+    python3 - "\$UFW_RULES_DIR" <<'PY'
+import os, shutil, sys, tempfile
+
+rules_dir = sys.argv[1]
+hex_tag = "AntiScanner-Block".encode("utf-8").hex()
+removed = 0
+
+def has_tag(line: str) -> bool:
+    return "AntiScanner-Block" in line or hex_tag in line.lower()
+
+for name in ("user.rules", "user6.rules"):
+    path = os.path.join(rules_dir, name)
+    if not os.path.isfile(path):
+        continue
+    with open(path, encoding="utf-8", errors="surrogateescape") as fh:
+        lines = fh.readlines()
+    kept = []
+    changed = False
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        nxt = lines[i + 1] if i + 1 < len(lines) else ""
+        if ln.startswith("### tuple ###") and (has_tag(ln) or (nxt.startswith(("-A ufw-user-input", "-A ufw6-user-input")) and has_tag(nxt))):
+            changed = True
+            i += 1
+            if i < len(lines) and lines[i].startswith(("-A ufw-user-input", "-A ufw6-user-input")):
+                removed += 1
+                i += 1
+            if i < len(lines) and lines[i].strip() == "":
+                i += 1
+            continue
+        if has_tag(ln):
+            changed = True
+            removed += 1
+            if kept and kept[-1].startswith("### tuple ###"):
+                kept.pop()
+            i += 1
+            continue
+        kept.append(ln)
+        i += 1
+    if changed:
+        fd, tmp = tempfile.mkstemp(prefix=".kto-ufw-", dir=rules_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape", newline="") as out:
+                out.writelines(kept)
+            try:
+                shutil.copymode(path, tmp)
+            except OSError:
+                pass
+            os.replace(tmp, path)
+        except Exception:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+
+print(removed)
+PY
+}
+
+detect_all_ssh_ports() {
+    {
+        [[ -r '${KTO_SSH_PORT_FILE}' ]] && awk 'NR == 1 && \$1 ~ /^[0-9]+\$/ {print \$1}' '${KTO_SSH_PORT_FILE}' 2>/dev/null || true
+        if command -v sshd >/dev/null 2>&1; then
+            sshd -T 2>/dev/null | awk '/^port / && \$2 ~ /^[0-9]+\$/ {print \$2}' || true
+        fi
+        printf '%s\n' "\$SSH_PORT"
+    } | awk '\$1 ~ /^[0-9]+\$/ && \$1 + 0 >= 1 && \$1 + 0 <= 65535 && !seen[\$1]++ {print \$1}' | sort -n
+}
+
+SSH_PORT="\$(awk 'NR == 1 {print \$1; exit}' '${KTO_SSH_PORT_FILE}' 2>/dev/null || true)"
+[[ "\$SSH_PORT" =~ ^[0-9]+\$ ]] || SSH_PORT="\$(sshd -T 2>/dev/null | awk '/^port / {print \$2; exit}' || true)"
+SSH_PORT="\${SSH_PORT:-22}"
+
+if (( MANAGE_SSH == 1 )) && command -v ufw >/dev/null 2>&1; then
     if prioritize_managed_ssh; then
         MANAGED_SSH=1
     fi
@@ -4405,6 +4520,129 @@ if (( MANAGE_SSH == 1 )); then
     ' | sort -u > "\$TRUSTED_FILE"
 fi
 
+if (( USE_NFT == 1 )); then
+    SSH_PORTS_CSV="\$(detect_all_ssh_ports | paste -sd ',' -)"
+    SSH_PORTS_CSV="\${SSH_PORTS_CSV:-\$SSH_PORT}"
+    NFT_COUNTS="\$(python3 - "\$TEMP_FILE" "\$NFT_TMP" "\$SSH_PORTS_CSV" "\$TRUSTED_FILE" <<'PY'
+import ipaddress, sys
+
+src, dst, ports_csv, trusted_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+v4, v6 = [], []
+with open(src, encoding="utf-8") as fh:
+    for line in fh:
+        val = line.strip()
+        if not val:
+            continue
+        net = ipaddress.ip_network(val, strict=False)
+        (v4 if net.version == 4 else v6).append(str(net))
+
+ports = sorted({int(p) for p in ports_csv.split(",") if p.isdigit() and 1 <= int(p) <= 65535})
+if not ports:
+    ports = [22]
+if len(ports) == 1:
+    port_rule = f"        tcp dport {ports[0]} accept\n"
+else:
+    port_rule = "        tcp dport { " + ", ".join(str(p) for p in ports) + " } accept\n"
+
+trusted_v4 = []
+try:
+    with open(trusted_path, encoding="utf-8") as fh:
+        for line in fh:
+            val = line.strip()
+            if val:
+                trusted_v4.append(str(ipaddress.IPv4Address(val)))
+except OSError:
+    pass
+trusted_rule = ""
+if trusted_v4:
+    uniq = sorted(set(trusted_v4))
+    if len(uniq) == 1:
+        trusted_rule = f"        ip saddr {uniq[0]} accept\n"
+    else:
+        trusted_rule = "        ip saddr { " + ", ".join(uniq) + " } accept\n"
+
+v4_el = ",\n        ".join(v4)
+v6_el = ",\n        ".join(v6)
+parts = [
+    "table inet kto_antiscanner\n",
+    "delete table inet kto_antiscanner\n",
+    "table inet kto_antiscanner {\n",
+    "    set block_v4 {\n",
+    "        type ipv4_addr\n",
+    "        flags interval\n",
+]
+if v4_el:
+    parts.append(f"        elements = {{\n        {v4_el}\n        }}\n")
+parts.extend([
+    "    }\n",
+    "    set block_v6 {\n",
+    "        type ipv6_addr\n",
+    "        flags interval\n",
+])
+if v6_el:
+    parts.append(f"        elements = {{\n        {v6_el}\n        }}\n")
+parts.extend([
+    "    }\n",
+    "    chain input {\n",
+    "        type filter hook input priority -10; policy accept;\n",
+    "        iifname \"lo\" accept\n",
+    "        ct state established,related accept\n",
+    trusted_rule,
+    port_rule,
+    "        ip saddr @block_v4 drop\n",
+    "        ip6 saddr @block_v6 drop\n",
+    "    }\n",
+    "}\n",
+])
+with open(dst, "w", encoding="utf-8", newline="\n") as out:
+    out.write("".join(parts))
+print(f"{len(v4)} {len(v6)}")
+PY
+    )"
+    IFS=' ' read -r V4_COUNT V6_COUNT <<< "\$NFT_COUNTS" || true
+    if [[ -s "\$CACHE_FILE" ]] && cmp -s "\$TEMP_FILE" "\$CACHE_FILE" &&
+        [[ -s "\$NFT_FILE" ]] && cmp -s "\$NFT_TMP" "\$NFT_FILE" &&
+        nft list table inet kto_antiscanner 2>/dev/null | grep -q 'elements ='; then
+        if (( UFW_LOCKED == 1 )); then
+            flock -u 9 || true
+            UFW_LOCKED=0
+        fi
+        echo "\$(date '+%Y-%m-%d %H:%M:%S') [SKIP] blacklist unchanged (\$TOTAL rules)" >> "\$LOG"
+        exit 0
+    fi
+    echo "\$(date '+%Y-%m-%d %H:%M:%S') [APPLY] applying \$TOTAL rules via nftables (v4=\$V4_COUNT v6=\$V6_COUNT)" >> "\$LOG"
+    nft add table inet kto_antiscanner >/dev/null 2>&1 || true
+    if nft -f "\$NFT_TMP" >> "\$LOG" 2>&1; then
+        mkdir -p "\$(dirname "\$NFT_FILE")"
+        install -m 0644 "\$NFT_TMP" "\$NFT_FILE"
+        REMOVED="\$(strip_legacy_ufw_antiscanner_rules 2>> "\$LOG" || echo 0)"
+        if [[ "\$REMOVED" =~ ^[0-9]+\$ && "\$REMOVED" -gt 0 ]] && command -v ufw >/dev/null 2>&1; then
+            ufw reload >/dev/null 2>&1 || true
+            if [[ -x "${HAPROXY_FIREWALL_MANAGER}" ]]; then
+                "${HAPROXY_FIREWALL_MANAGER}" >> "\$LOG" 2>&1 ||
+                    echo "\$(date '+%Y-%m-%d %H:%M:%S') [ERROR] failed to restore HAProxy UFW rules" >> "\$LOG"
+            fi
+        fi
+        if (( UFW_LOCKED == 1 )); then
+            flock -u 9 || true
+            UFW_LOCKED=0
+        fi
+        if (( MANAGE_SSH == 1 )) && [[ -x "\$SSH_GUARD" ]] && [[ "\$REMOVED" =~ ^[0-9]+\$ && "\$REMOVED" -gt 0 ]]; then
+            "\$SSH_GUARD" >> "\$LOG" 2>&1 ||
+                echo "\$(date '+%Y-%m-%d %H:%M:%S') [ERROR] failed to restore managed SSH UFW rule" >> "\$LOG"
+        fi
+        mkdir -p "\$(dirname "\$CACHE_FILE")"
+        install -m 0600 "\$TEMP_FILE" "\$CACHE_FILE"
+        echo "\$(date '+%Y-%m-%d %H:%M:%S') [SUCCESS] AntiScanner updated via nftables (\$TOTAL rules; v4=\$V4_COUNT v6=\$V6_COUNT; removed_legacy_ufw=\$REMOVED)" >> "\$LOG"
+        exit 0
+    fi
+    if [[ "\$BACKEND" == "nft" ]] || ! command -v ufw >/dev/null 2>&1; then
+        echo "\$(date '+%Y-%m-%d %H:%M:%S') [ERROR] failed to apply nftables blacklist; existing rules preserved" >> "\$LOG"
+        exit 1
+    fi
+    echo "\$(date '+%Y-%m-%d %H:%M:%S') [WARN] nftables load failed; falling back to ufw" >> "\$LOG"
+fi
+
 if [[ -s "\$CACHE_FILE" ]] && cmp -s "\$TEMP_FILE" "\$CACHE_FILE"; then
     CURRENT="\$(ufw status 2>/dev/null | awk '/AntiScanner-Block/ {count++} END {print count+0}')"
     if [[ "\$CURRENT" == "\$TOTAL" ]]; then
@@ -4415,9 +4653,7 @@ fi
 
 if [[ -s "\$TEMP_FILE" ]]; then
     echo "\$(date '+%Y-%m-%d %H:%M:%S') [APPLY] applying \$TOTAL rules" >> "\$LOG"
-    for rules_file in "\$UFW_RULES_DIR/user.rules" "\$UFW_RULES_DIR/user6.rules"; do
-        [[ -f "\$rules_file" ]] && sed -i '/AntiScanner-Block/d' "\$rules_file"
-    done
+    strip_legacy_ufw_antiscanner_rules >/dev/null 2>> "\$LOG" || true
 
     PROCESSED=0
     FAILED=0
@@ -4494,9 +4730,27 @@ Nice=10
 WantedBy=multi-user.target
 EOF
 
+    write_root_file "$ANTISCANNER_NFT_UNIT" <<EOF
+[Unit]
+Description=Load KTO AntiScanner nftables interval sets
+After=network-pre.target ufw.service
+Wants=network-pre.target
+ConditionPathExists=${ANTISCANNER_NFT_FILE}
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'nft_bin="\$(command -v nft || true)"; [ -n "\$nft_bin" ] || exit 0; "\$nft_bin" add table inet kto_antiscanner 2>/dev/null || true; exec "\$nft_bin" -f "${ANTISCANNER_NFT_FILE}"'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
     cmd "${SUDO[@]}" systemctl daemon-reload
+    cmd "${SUDO[@]}" systemctl enable "$ANTISCANNER_NFT_SERVICE" || true
     cmd "${SUDO[@]}" systemctl enable antiscanner-update.service
-    if [[ "$existing_rules" =~ ^[0-9]+$ && "$existing_rules" -gt 0 ]]; then
+    if [[ "$existing_rules" =~ ^[0-9]+$ && "$existing_rules" -gt 0 ]] &&
+        { [[ "${KTO_ANTISCANNER_BACKEND:-auto}" == "ufw" ]] || "${SUDO[@]}" test -s "$ANTISCANNER_NFT_FILE" 2>/dev/null || ! command_exists nft || ! "${SUDO[@]}" nft list tables >/dev/null 2>&1; }; then
         echo "AntiScanner update skipped: rules already present ($existing_rules)" >> "$LOG_FILE"
     elif [[ "$update_mode" == "background" ]]; then
         update_state="$(run_systemctl_bounded 5 show antiscanner-update.service -p ActiveState --value 2>/dev/null || true)"
@@ -4520,7 +4774,7 @@ opt_prepare_system() {
     cmd "${SUDO[@]}" apt-get clean || true
     cmd "${SUDO[@]}" apt-get autoclean || true
     if [[ "${KTO_DESTRUCTIVE_CLEANUP:-0}" == "1" ]]; then
-        cmd "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get autoremove --purge -y || true
+        cmd "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 autoremove --purge -y || true
     fi
     if command_exists journalctl; then
         cmd "${SUDO[@]}" journalctl --vacuum-size=256M --vacuum-time=7d || true
@@ -4528,7 +4782,7 @@ opt_prepare_system() {
     cmd "${SUDO[@]}" rm -f /etc/apt/sources.list.d/ookla_speedtest-cli.list || true
     if package_installed snapd && [[ "${KTO_PURGE_SNAPD:-0}" == "1" ]]; then
         cmd "${SUDO[@]}" systemctl disable --now snapd.socket snapd.service || true
-        cmd "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get purge -y snapd || true
+        cmd "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 purge -y snapd || true
     elif package_installed snapd; then
         echo "snapd purge skipped: set KTO_PURGE_SNAPD=1 to remove it" >> "$LOG_FILE"
     fi
@@ -4536,8 +4790,8 @@ opt_prepare_system() {
 
 optimization_packages() {
     local packages cpus
-    packages=(ca-certificates curl wget gnupg2 ufw openssl dnsutils jq logrotate)
-    if [[ "$MACHINE_MODE" == "node" ]]; then
+    packages=(ca-certificates curl wget gnupg2 ufw openssl dnsutils jq logrotate ethtool iproute2 nftables)
+    if [[ "$MACHINE_MODE" == "node" || "$MACHINE_MODE" == "whitelist" ]]; then
         packages+=(chrony cpufrequtils tar xz-utils)
         cpus="$(cpu_count)"
         if (( cpus > 1 )); then
@@ -4834,13 +5088,24 @@ cleanup_superseded_kto_files() {
         [[ "$path" == "$KTO_LOGROTATE_CONF" ]] && continue
         cmd "${SUDO[@]}" rm -f "$path" || true
     done
+
+    if "${SUDO[@]}" test -f /etc/sysctl.d/999-kto-opt.conf 2>/dev/null &&
+        "${SUDO[@]}" grep -qs 'KTO Fleet full optimization pack' /etc/sysctl.d/999-kto-opt.conf; then
+        cmd "${SUDO[@]}" rm -f /etc/sysctl.d/999-kto-opt.conf || true
+    fi
+    if "${SUDO[@]}" test -f /etc/systemd/journald.conf.d/99-kto-limit.conf 2>/dev/null &&
+        "${SUDO[@]}" grep -qsE '^SystemMaxUse=(32|64)M$' /etc/systemd/journald.conf.d/99-kto-limit.conf &&
+        "${SUDO[@]}" grep -qsE '^RuntimeMaxUse=32M$' /etc/systemd/journald.conf.d/99-kto-limit.conf &&
+        "${SUDO[@]}" grep -qsE '^MaxRetentionSec=7day$' /etc/systemd/journald.conf.d/99-kto-limit.conf; then
+        cmd "${SUDO[@]}" rm -f /etc/systemd/journald.conf.d/99-kto-limit.conf || true
+    fi
 }
 
 opt_storage_guard() {
     cmd "${SUDO[@]}" apt-get clean || true
     cmd "${SUDO[@]}" apt-get autoclean || true
     if [[ "${KTO_DESTRUCTIVE_CLEANUP:-0}" == "1" ]]; then
-        cmd "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get autoremove --purge -y || true
+        cmd "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 autoremove --purge -y || true
     fi
 
     cmd "${SUDO[@]}" mkdir -p /etc/systemd/journald.conf.d /etc/logrotate.d
@@ -4872,6 +5137,16 @@ $LOG_FILE {
     delaycompress
     copytruncate
 }
+
+$ANTISCANNER_LOG_FILE {
+    size 5M
+    rotate 3
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+}
 EOF
     if command_exists logrotate; then
         cmd "${SUDO[@]}" logrotate "$KTO_LOGROTATE_CONF" || true
@@ -4892,6 +5167,9 @@ EOF
 
     configure_docker_log_rotation
     ensure_existing_remnanode_log_rotation
+    if "${SUDO[@]}" test -s "${KTO_SELFSTEAL_CADDYFILE:-/opt/caddy/Caddyfile}" 2>/dev/null; then
+        harden_selfsteal_caddy || true
+    fi
 }
 
 print_disk_usage_top() {
@@ -4960,58 +5238,222 @@ recommended_gomemlimit() {
         printf '5GiB\n'
     elif (( mem_mb >= 3072 )); then
         printf '2560MiB\n'
+    elif (( mem_mb > 0 && mem_mb < 1536 )); then
+        printf '768MiB\n'
     else
         printf '1280MiB\n'
     fi
 }
 
+KTO_REMNA_GOMEMLIMIT_UPDATED=0
+
 configure_remna_gomemlimit() {
-    local compose_file="${REMNA_DIR}/docker-compose.yml" limit
+    local compose_file="${REMNA_DIR}/docker-compose.yml" limit tmp status=""
+    KTO_REMNA_GOMEMLIMIT_UPDATED=0
     [[ "$MACHINE_MODE" == "node" ]] || return 0
     "${SUDO[@]}" test -s "$compose_file" 2>/dev/null || return 0
     command_exists python3 || return 0
-    if "${SUDO[@]}" grep -q 'GOMEMLIMIT' "$compose_file" 2>/dev/null; then
-        return 0
-    fi
     limit="$(recommended_gomemlimit)"
-    "${SUDO[@]}" python3 - "$compose_file" "$limit" >> "$LOG_FILE" 2>&1 <<'PY' || true
-import re, shutil, sys
+    tmp="$(mktemp)"
+    status="$("${SUDO[@]}" python3 - "$compose_file" "$limit" "$tmp" 2>> "$LOG_FILE" <<'PY' || true
+import re, sys
 from pathlib import Path
 
-p = Path(sys.argv[1])
+src = Path(sys.argv[1])
 limit = sys.argv[2]
-txt = p.read_text(encoding="utf-8")
-if "GOMEMLIMIT" in txt:
+dst = Path(sys.argv[3])
+txt = src.read_text(encoding="utf-8")
+lines = txt.splitlines(keepends=True)
+if lines and not lines[-1].endswith(("\n", "\r")):
+    lines[-1] += "\n"
+
+def indent_of(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+def is_blank_or_comment(line: str) -> bool:
+    s = line.strip()
+    return not s or s.startswith("#")
+
+# Locate services: block at top level
+services_start = None
+services_end = len(lines)
+for i, ln in enumerate(lines):
+    if re.match(r"^services:\s*(#.*)?$", ln):
+        services_start = i + 1
+        continue
+    if services_start is not None and not is_blank_or_comment(ln) and indent_of(ln) == 0:
+        services_end = i
+        break
+
+if services_start is None:
     raise SystemExit(0)
 
-shutil.copy2(p, p.with_suffix(".yml.kto-backup-gomemlimit"))
-lines = txt.splitlines(keepends=True)
-out = []
-inserted = False
-for i, ln in enumerate(lines):
-    out.append(ln)
-    if not inserted and re.match(r"^\s+environment:\s*$", ln):
-        nxt = lines[i + 1] if i + 1 < len(lines) else "      - X=1\n"
-        m = re.match(r"^(\s+)(-\s+)?", nxt)
-        indent = m.group(1) if m else "      "
-        if m and m.group(2):
-            out.append(f"{indent}- GOMEMLIMIT={limit}\n")
-        else:
-            out.append(f"{indent}GOMEMLIMIT: {limit}\n")
-        inserted = True
+# Enumerate direct service blocks under services:
+svc_indent = None
+services = []
+for i in range(services_start, services_end):
+    ln = lines[i]
+    if is_blank_or_comment(ln):
+        continue
+    ind = indent_of(ln)
+    if svc_indent is None:
+        svc_indent = ind
+    if ind == svc_indent:
+        m = re.match(r"^([ ]*)([A-Za-z0-9_.-]+):\s*(#.*)?$", ln)
+        if m:
+            services.append([m.group(2), i, services_end])
 
-if not inserted:
-    out = []
-    for ln in lines:
-        out.append(ln)
-        if not inserted and re.match(r"^(\s+)image:\s*remnawave/node", ln):
-            ind = re.match(r"^(\s+)", ln).group(1)
-            out.append(f"{ind}environment:\n{ind}  - GOMEMLIMIT={limit}\n")
+for idx in range(len(services) - 1):
+    services[idx][2] = services[idx + 1][1]
+
+target = None
+for name, s, e in services:
+    if name == "remnanode":
+        target = (s, e)
+        break
+if target is None:
+    for name, s, e in services:
+        if any(re.match(r"^[ ]+image:\s*['\"]?remnawave/node\b", lines[j]) for j in range(s + 1, e)):
+            target = (s, e)
+            break
+if target is None:
+    raise SystemExit(0)
+
+s, e = target
+for j in range(s + 1, e):
+    ln = lines[j]
+    if is_blank_or_comment(ln):
+        continue
+    if re.match(r"^[ ]*(-\s*['\"]?GOMEMLIMIT=|['\"]?GOMEMLIMIT['\"]?\s*:)", ln):
+        raise SystemExit(0)
+
+inserted = False
+env_idx = None
+for j in range(s + 1, e):
+    ln = lines[j]
+    if is_blank_or_comment(ln):
+        continue
+    if indent_of(ln) > svc_indent and re.match(r"^[ ]+environment:\s*(\[\s*\]|\{\s*\})?\s*(#.*)?$", ln):
+        # Ensure it's a direct property of the target service
+        env_idx = j
+        break
+
+out = list(lines)
+if env_idx is not None:
+    env_ln = out[env_idx]
+    env_ind = " " * indent_of(env_ln)
+    if re.match(r"^[ ]+environment:\s*\[\s*\]\s*(#.*)?$", env_ln):
+        out[env_idx] = f"{env_ind}environment:\n{env_ind}  - GOMEMLIMIT={limit}\n"
+        inserted = True
+    elif re.match(r"^[ ]+environment:\s*\{\s*\}\s*(#.*)?$", env_ln):
+        out[env_idx] = f"{env_ind}environment:\n{env_ind}  GOMEMLIMIT: {limit}\n"
+        inserted = True
+    else:
+        child_ind = env_ind + "  "
+        is_list = True
+        for k in range(env_idx + 1, e):
+            cln = out[k]
+            if is_blank_or_comment(cln):
+                continue
+            cind = indent_of(cln)
+            if cind <= len(env_ind):
+                break
+            cm = re.match(r"^([ ]+)(-\s+)?", cln)
+            if cm:
+                child_ind = cm.group(1)
+                is_list = bool(cm.group(2))
+            break
+        entry = f"{child_ind}- GOMEMLIMIT={limit}\n" if is_list else f"{child_ind}GOMEMLIMIT: {limit}\n"
+        out.insert(env_idx + 1, entry)
+        inserted = True
+else:
+    for j in range(s + 1, e):
+        ln = out[j]
+        if re.match(r"^([ ]+)image:\s*", ln):
+            ind = " " * indent_of(ln)
+            out.insert(j + 1, f"{ind}environment:\n{ind}  - GOMEMLIMIT={limit}\n")
             inserted = True
+            break
 
 if inserted:
-    p.write_text("".join(out), encoding="utf-8")
+    dst.write_text("".join(out), encoding="utf-8", newline="\n")
+    print("UPDATED")
 PY
+)"
+    if [[ "$status" != "UPDATED" || ! -s "$tmp" ]]; then
+        rm -f "$tmp"
+        return 0
+    fi
+    if command_exists docker && "${SUDO[@]}" docker compose version >/dev/null 2>&1; then
+        if ! (cd "$REMNA_DIR" && "${SUDO[@]}" docker compose -f "$tmp" config >/dev/null) >> "$LOG_FILE" 2>&1; then
+            rm -f "$tmp"
+            warn "Не удалось проверить docker-compose.yml после добавления GOMEMLIMIT; файл оставлен без изменений."
+            return 0
+        fi
+    fi
+    "${SUDO[@]}" cp -a "$compose_file" "${compose_file}.kto-backup-gomemlimit" >> "$LOG_FILE" 2>&1 || true
+    if "${SUDO[@]}" install -m 0644 "$tmp" "$compose_file" >> "$LOG_FILE" 2>&1; then
+        KTO_REMNA_GOMEMLIMIT_UPDATED=1
+        echo "Remnanode GOMEMLIMIT=${limit} added (applies on next container recreate)" >> "$LOG_FILE"
+    fi
+    rm -f "$tmp"
+}
+
+opt_swapfile_fallback() {
+    local swapfile="${KTO_SWAPFILE:-/swapfile}"
+    local fstab="${KTO_FSTAB_FILE:-/etc/fstab}"
+    local fstype free_kb mem_mb size_mb=2048
+
+    [[ "${KTO_SWAPFILE_FALLBACK:-1}" == "1" ]] || return 0
+    zram_active && return 0
+    (( $(swap_total_mb) == 0 )) || return 0
+    zram_recommended || return 0
+
+    fstype="$(df -PT / 2>/dev/null | awk 'NR == 2 {print $2; exit}' || true)"
+    case "$fstype" in
+        ""|tmpfs|overlay|btrfs|zfs|nfs|nfs4|cifs|fuse*|squashfs)
+            echo "swapfile fallback skipped: unsupported root fstype=${fstype:-unknown}" >> "$LOG_FILE"
+            return 0
+            ;;
+    esac
+
+    free_kb="$(filesystem_available_kb /)"
+    if [[ ! "$free_kb" =~ ^[0-9]+$ ]] || (( free_kb < 6291456 )); then
+        echo "swapfile fallback skipped: insufficient free disk on / (${free_kb:-0} KiB)" >> "$LOG_FILE"
+        return 0
+    fi
+    if ! command_exists mkswap || ! command_exists swapon; then
+        echo "swapfile fallback skipped: mkswap/swapon not found" >> "$LOG_FILE"
+        return 0
+    fi
+    if awk -v sf="$swapfile" '$1 == sf {found=1} END{exit found ? 0 : 1}' /proc/swaps 2>/dev/null; then
+        return 0
+    fi
+
+    mem_mb="$(memory_total_mb)"
+    if [[ "$mem_mb" =~ ^[0-9]+$ ]] && (( mem_mb > 0 && mem_mb <= 1024 )); then
+        size_mb=1024
+    fi
+
+    stage "Создаю резервный дисковый swapfile (${size_mb}M)"
+    "${SUDO[@]}" rm -f "$swapfile" >/dev/null 2>&1 || true
+    if ! { command_exists fallocate && cmd "${SUDO[@]}" fallocate -l "${size_mb}M" "$swapfile"; }; then
+        if ! cmd "${SUDO[@]}" dd if=/dev/zero "of=${swapfile}" bs=1M "count=${size_mb}" status=none; then
+            "${SUDO[@]}" rm -f "$swapfile" >/dev/null 2>&1 || true
+            return 1
+        fi
+    fi
+    if ! cmd "${SUDO[@]}" chmod 0600 "$swapfile" ||
+        ! cmd "${SUDO[@]}" mkswap "$swapfile" ||
+        ! cmd "${SUDO[@]}" swapon -p 10 "$swapfile"; then
+        "${SUDO[@]}" rm -f "$swapfile" >/dev/null 2>&1 || true
+        return 1
+    fi
+    if "${SUDO[@]}" test -f "$fstab" 2>/dev/null &&
+        ! "${SUDO[@]}" awk -v sf="$swapfile" '!/^[[:space:]]*#/ && $1 == sf {found=1} END{exit found ? 0 : 1}' "$fstab" 2>/dev/null; then
+        printf '%s none swap sw,pri=10 0 0\n' "$swapfile" | "${SUDO[@]}" tee -a "$fstab" >/dev/null 2>&1 || true
+    fi
+    ok "Резервный swapfile активирован: ${swapfile} (${size_mb}M)"
 }
 
 opt_memory_guard() {
@@ -5020,6 +5462,9 @@ opt_memory_guard() {
     if zram_recommended; then
         if ! opt_zram optional; then
             warn "Продолжаю настройку памяти без ZRAM."
+            if ! opt_swapfile_fallback; then
+                warn "Дисковый swapfile не создан; сервер остаётся без swap."
+            fi
         fi
     fi
     if zram_active; then
@@ -5033,11 +5478,7 @@ vm.dirty_background_ratio = 5
 vm.dirty_ratio = 20
 vm.page-cluster = 0
 EOF
-    if command_exists flock && "${SUDO[@]}" mkdir -p /run/lock >/dev/null 2>&1; then
-        cmd "${SUDO[@]}" flock -w 30 "${KTO_SYSCTL_LOCK_FILE:-/run/lock/kto-sysctl.lock}" sysctl --system || true
-    else
-        cmd "${SUDO[@]}" sysctl --system || true
-    fi
+    run_sysctl_locked --system || true
     configure_remna_gomemlimit || true
 }
 
@@ -5151,7 +5592,8 @@ prepare_xanmod_grub_state() {
 }
 
 select_xanmod_grub_entry() {
-    local version submenu_id entry_id saved_entry
+    local version submenu_id entry_id saved_entry current_saved=""
+    local boot_dir="${KTO_BOOT_DIR:-/boot}" need_grub_update=0
     if google_cloud_detected; then
         fail "GCloud: выбор XanMod в GRUB заблокирован."
         return 1
@@ -5160,19 +5602,30 @@ select_xanmod_grub_entry() {
     [[ -n "$version" ]] || return 1
 
     prepare_xanmod_grub_state || return 1
-    if [[ ! -s "/boot/initrd.img-${version}" ]]; then
+    if [[ ! -s "${boot_dir}/initrd.img-${version}" ]]; then
         cmd "${SUDO[@]}" update-initramfs -c -k "$version" || return 1
-    else
+        need_grub_update=1
+    elif [[ "${KTO_FORCE_INITRAMFS:-0}" == "1" ]]; then
         cmd "${SUDO[@]}" update-initramfs -u -k "$version" || return 1
+        need_grub_update=1
     fi
-    write_root_file "$XANMOD_GRUB_DEFAULT_FILE" <<'EOF'
+    write_root_file_if_changed "$XANMOD_GRUB_DEFAULT_FILE" <<'EOF'
 # Managed by kto. Keep the selected XanMod entry across package updates.
 GRUB_DEFAULT=saved
 GRUB_SAVEDEFAULT=false
 EOF
-    cmd "${SUDO[@]}" update-grub || return 1
+    if (( ROOT_FILE_UPDATED == 1 )); then
+        need_grub_update=1
+    fi
+    if [[ ! -s "${boot_dir}/grub/grub.cfg" ]] ||
+        ! grep -Fq "$version" "${boot_dir}/grub/grub.cfg" 2>/dev/null; then
+        need_grub_update=1
+    fi
+    if (( need_grub_update == 1 )); then
+        cmd "${SUDO[@]}" update-grub || return 1
+    fi
 
-    if ! command_exists grub-set-default || [[ ! -s /boot/grub/grub.cfg ]]; then
+    if ! command_exists grub-set-default || [[ ! -s "${boot_dir}/grub/grub.cfg" ]]; then
         warn "XanMod установлен, но grub-set-default недоступен; GRUB выберет самое новое ядро автоматически."
         return 0
     fi
@@ -5186,7 +5639,7 @@ EOF
                 exit
             }
         }
-    ' /boot/grub/grub.cfg 2>/dev/null || true)"
+    ' "${boot_dir}/grub/grub.cfg" 2>/dev/null || true)"
     entry_id="$(awk -v version="$version" '
         /^[[:space:]]*menuentry / && index($0, version) && $0 !~ /recovery mode/ {
             if (match($0, /(--id|\$menuentry_id_option)[[:space:]]+\047[^\047]+\047/)) {
@@ -5197,13 +5650,21 @@ EOF
                 exit
             }
         }
-    ' /boot/grub/grub.cfg 2>/dev/null || true)"
+    ' "${boot_dir}/grub/grub.cfg" 2>/dev/null || true)"
     if [[ -z "$entry_id" ]]; then
         warn "XanMod установлен, но его GRUB entry не найден; оставляю безопасный автоматический выбор нового ядра."
         return 0
     fi
     saved_entry="$entry_id"
     [[ -z "$submenu_id" ]] || saved_entry="${submenu_id}>${entry_id}"
+    if command_exists grub-editenv && [[ -r "${boot_dir}/grub/grubenv" ]]; then
+        current_saved="$("${SUDO[@]}" grub-editenv "${boot_dir}/grub/grubenv" list 2>/dev/null |
+            awk -F= '$1 == "saved_entry" { sub(/^[^=]*=/, ""); print; exit }' || true)"
+    fi
+    if [[ "$current_saved" == "$saved_entry" ]]; then
+        printf 'XanMod GRUB saved entry already set: %s\n' "$saved_entry" >> "$LOG_FILE"
+        return 0
+    fi
     if ! cmd "${SUDO[@]}" grub-set-default "$saved_entry"; then
         fail "XanMod: не удалось выбрать kernel в GRUB"
         return 1
@@ -5378,6 +5839,8 @@ net.netfilter.nf_conntrack_tcp_timeout_time_wait = 30
 net.netfilter.nf_conntrack_tcp_timeout_fin_wait = 60
 net.netfilter.nf_conntrack_tcp_timeout_close_wait = 60
 net.netfilter.nf_conntrack_tcp_timeout_last_ack = 30
+net.netfilter.nf_conntrack_udp_timeout = 30
+net.netfilter.nf_conntrack_udp_timeout_stream = 120
 net.netfilter.nf_conntrack_generic_timeout = 120
 EOF
     write_root_file "$KTO_CONNTRACK_MODPROBE_CONF" <<EOF || return 1
@@ -5385,7 +5848,7 @@ EOF
 options nf_conntrack hashsize=${target_buckets}
 EOF
 
-    if ! cmd "${SUDO[@]}" sysctl -p "$KTO_CONNTRACK_SYSCTL_CONF"; then
+    if ! run_sysctl_locked -p "$KTO_CONNTRACK_SYSCTL_CONF"; then
         fail "Не удалось применить параметры conntrack"
         return 1
     fi
@@ -5452,23 +5915,265 @@ network_buffer_values() {
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$sock_def" "$sock_max" "$tcp_rdef" "$tcp_wdef" "$tcp_max" "$optmem_max"
 }
 
+apply_cpu_performance_governor() {
+    local gov_file
+    for gov_file in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+        [[ -e "$gov_file" ]] || continue
+        printf 'performance\n' | "${SUDO[@]}" tee "$gov_file" >/dev/null 2>&1 || true
+    done
+}
+
+opt_nic_tune() {
+    local mem_mb fq_limit fq_flow_limit fq_buckets rfs_entries script_updated=0 unit_updated=0
+    mem_mb="$(memory_total_mb)"
+    [[ "$mem_mb" =~ ^[0-9]+$ ]] || mem_mb=0
+    if (( mem_mb > 0 && mem_mb < 3072 )); then
+        fq_limit=32768
+        fq_flow_limit=512
+        fq_buckets=4096
+        rfs_entries=32768
+    else
+        fq_limit=65536
+        fq_flow_limit=1024
+        fq_buckets=8192
+        rfs_entries=65536
+    fi
+    if [[ "$MACHINE_MODE" == "node" ]] && node_profile_includes_hysteria2; then
+        fq_flow_limit=2048
+    fi
+
+    cmd "${SUDO[@]}" mkdir -p "$(dirname "$KTO_NIC_TUNE_SCRIPT")" "$(dirname "$KTO_NIC_TUNE_UNIT")" || true
+    write_root_file_mode_if_changed 0755 "$KTO_NIC_TUNE_SCRIPT" <<EOF
+#!/usr/bin/env bash
+set -Eeuo pipefail
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+SYS_NET="\${KTO_SYS_NET:-/sys/class/net}"
+PROC_DIR="\${KTO_PROC_DIR:-/proc}"
+FQ_LIMIT="\${KTO_FQ_LIMIT:-${fq_limit}}"
+FQ_FLOW_LIMIT="\${KTO_FQ_FLOW_LIMIT:-${fq_flow_limit}}"
+FQ_BUCKETS="\${KTO_FQ_BUCKETS:-${fq_buckets}}"
+RFS_ENTRIES="\${KTO_RFS_ENTRIES:-${rfs_entries}}"
+
+IF="\${KTO_NIC_IFACE:-}"
+if [[ -z "\$IF" ]] && command -v ip >/dev/null 2>&1; then
+    IF="\$(ip -4 route show default 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if (\$i == "dev") { print \$(i + 1); exit }}' || true)"
+fi
+[[ -n "\$IF" ]] || exit 0
+case "\$IF" in
+    lo|warp*|wg*|docker*|veth*|br-*|ifb*|virbr*|tailscale*|tun*) exit 0 ;;
+esac
+[[ -d "\${SYS_NET}/\${IF}" ]] || exit 0
+
+if command -v ip >/dev/null 2>&1; then
+    ip link set dev "\$IF" txqueuelen 4096 >/dev/null 2>&1 || true
+fi
+
+if command -v ethtool >/dev/null 2>&1; then
+    RING_INFO="\$(ethtool -g "\$IF" 2>/dev/null || true)"
+    if [[ -n "\$RING_INFO" ]]; then
+        MAX_RX="\$(awk '/Pre-set maximums:/{f=1;next} /Current hardware settings:/{f=0} f && /^RX:/{print \$2; exit}' <<< "\$RING_INFO")"
+        CUR_RX="\$(awk '/Current hardware settings:/{f=1;next} f && /^RX:/{print \$2; exit}' <<< "\$RING_INFO")"
+        MAX_TX="\$(awk '/Pre-set maximums:/{f=1;next} /Current hardware settings:/{f=0} f && /^TX:/{print \$2; exit}' <<< "\$RING_INFO")"
+        CUR_TX="\$(awk '/Current hardware settings:/{f=1;next} f && /^TX:/{print \$2; exit}' <<< "\$RING_INFO")"
+        RING_ARGS=()
+        if [[ "\$MAX_RX" =~ ^[0-9]+\$ && "\$CUR_RX" =~ ^[0-9]+\$ && "\$MAX_RX" -ge 1024 ]]; then
+            TARGET_RX="\$MAX_RX"
+            (( TARGET_RX > 4096 )) && TARGET_RX=4096
+            (( CUR_RX < TARGET_RX )) && RING_ARGS+=(rx "\$TARGET_RX")
+        fi
+        if [[ "\$MAX_TX" =~ ^[0-9]+\$ && "\$CUR_TX" =~ ^[0-9]+\$ && "\$MAX_TX" -ge 1024 ]]; then
+            TARGET_TX="\$MAX_TX"
+            (( TARGET_TX > 4096 )) && TARGET_TX=4096
+            (( CUR_TX < TARGET_TX )) && RING_ARGS+=(tx "\$TARGET_TX")
+        fi
+        if (( \${#RING_ARGS[@]} > 0 )); then
+            ethtool -G "\$IF" "\${RING_ARGS[@]}" >/dev/null 2>&1 || true
+        fi
+    fi
+fi
+
+CORES="\${KTO_CPU_COUNT:-\$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)}"
+[[ "\$CORES" =~ ^[0-9]+\$ && "\$CORES" -gt 0 ]] || CORES=1
+
+RXQ=0
+for qdir in "\${SYS_NET}/\${IF}/queues"/rx-*; do
+    [[ -d "\$qdir" ]] && RXQ=\$(( RXQ + 1 ))
+done
+
+build_rps_cpumask() {
+    local cores="\$1" busy_csv="\${2:-}"
+    local words=\$(( (cores + 31) / 32 ))
+    local w c start end word hex out=""
+    for (( w = words - 1; w >= 0; w-- )); do
+        start=\$(( w * 32 ))
+        end=\$(( start + 31 ))
+        (( end >= cores )) && end=\$(( cores - 1 ))
+        word=0
+        for (( c = start; c <= end; c++ )); do
+            if [[ -n "\$busy_csv" && ",\${busy_csv}," == *",\${c},"* ]]; then
+                continue
+            fi
+            word=\$(( word | (1 << (c - start)) ))
+        done
+        if [[ -z "\$out" ]]; then
+            if (( word == 0 && w > 0 )); then
+                continue
+            fi
+            printf -v hex '%x' "\$word"
+            out="\$hex"
+        else
+            printf -v hex '%08x' "\$word"
+            out="\${out},\${hex}"
+        fi
+    done
+    printf '%s\n' "\${out:-0}"
+}
+
+detect_busy_irq_cpus() {
+    local iface="\$1" cores="\$2" dev_name="" interrupts="\${PROC_DIR}/interrupts"
+    (( cores >= 3 )) || return 0
+    [[ -r "\$interrupts" ]] || return 0
+    if [[ -L "\${SYS_NET}/\${iface}/device" ]]; then
+        dev_name="\$(basename "\$(readlink -f "\${SYS_NET}/\${iface}/device" 2>/dev/null || true)" 2>/dev/null || true)"
+    fi
+    awk -v iface="\$iface" -v dev="\$dev_name" -v cores="\$cores" '
+        BEGIN { count = 0 }
+        {
+            matched = (index(\$0, iface) > 0)
+            if (!matched && dev != "" && index(\$0, dev) > 0) matched = 1
+            if (!matched) next
+            if (NF < cores + 1) next
+            maxv = -1; maxc = -1
+            for (i = 2; i <= cores + 1; i++) {
+                if (\$i !~ /^[0-9]+\$/) { maxc = -1; break }
+                v = \$i + 0
+                if (v > maxv) { maxv = v; maxc = i - 2 }
+            }
+            if (maxc >= 0 && maxv > 1000 && !seen[maxc]++) {
+                busy[count++] = maxc
+            }
+        }
+        END {
+            if (count > 0 && count < cores) {
+                for (i = 0; i < count; i++) {
+                    printf "%s%d", (i ? "," : ""), busy[i]
+                }
+                printf "\n"
+            }
+        }
+    ' "\$interrupts" 2>/dev/null || true
+}
+
+if [[ -w "\${PROC_DIR}/sys/net/core/rps_sock_flow_entries" ]]; then
+    printf '%s\n' "\$RFS_ENTRIES" > "\${PROC_DIR}/sys/net/core/rps_sock_flow_entries" 2>/dev/null || true
+elif command -v sysctl >/dev/null 2>&1; then
+    sysctl -qw "net.core.rps_sock_flow_entries=\${RFS_ENTRIES}" >/dev/null 2>&1 || true
+fi
+
+if (( RXQ == 1 && CORES > 1 )); then
+    BUSY_CPUS="\$(detect_busy_irq_cpus "\$IF" "\$CORES")"
+    MASK="\$(build_rps_cpumask "\$CORES" "\$BUSY_CPUS")"
+    [[ "\$MASK" == "0" ]] && MASK="\$(build_rps_cpumask "\$CORES" "")"
+    printf '%s\n' "\$MASK" > "\${SYS_NET}/\${IF}/queues/rx-0/rps_cpus" 2>/dev/null || true
+    printf '%s\n' "\$RFS_ENTRIES" > "\${SYS_NET}/\${IF}/queues/rx-0/rps_flow_cnt" 2>/dev/null || true
+elif (( RXQ > 1 )); then
+    PER_Q=\$(( RFS_ENTRIES / RXQ ))
+    (( PER_Q < 1024 )) && PER_Q=1024
+    for qdir in "\${SYS_NET}/\${IF}/queues"/rx-*; do
+        [[ -d "\$qdir" ]] || continue
+        printf '0\n' > "\${qdir}/rps_cpus" 2>/dev/null || true
+        printf '%s\n' "\$PER_Q" > "\${qdir}/rps_flow_cnt" 2>/dev/null || true
+    done
+fi
+
+if command -v tc >/dev/null 2>&1; then
+    ROOT_QDISC="\$(tc qdisc show dev "\$IF" 2>/dev/null | awk '/(^|[[:space:]])root([[:space:]]|\$)/ { print \$2; exit }' || true)"
+    if [[ "\$ROOT_QDISC" != "htb" ]]; then
+        if (( RXQ > 1 )); then
+            if tc qdisc replace dev "\$IF" root handle 1: mq >/dev/null 2>&1 &&
+                tc qdisc show dev "\$IF" 2>/dev/null | grep -Eq '^qdisc mq 1:.*root'; then
+                for (( q = 1; q <= RXQ; q++ )); do
+                    printf -v qhex '%x' "\$q"
+                    tc qdisc replace dev "\$IF" parent "1:\${qhex}" fq limit 32768 flow_limit 512 buckets 4096 >/dev/null 2>&1 || true
+                done
+            else
+                tc qdisc replace dev "\$IF" root fq limit "\$FQ_LIMIT" flow_limit "\$FQ_FLOW_LIMIT" buckets "\$FQ_BUCKETS" >/dev/null 2>&1 || true
+            fi
+        else
+            tc qdisc replace dev "\$IF" root fq limit "\$FQ_LIMIT" flow_limit "\$FQ_FLOW_LIMIT" buckets "\$FQ_BUCKETS" >/dev/null 2>&1 || true
+        fi
+    fi
+fi
+EOF
+    script_updated="$ROOT_FILE_UPDATED"
+
+    write_root_file_if_changed "$KTO_NIC_TUNE_UNIT" <<EOF
+[Unit]
+Description=KTO NIC RPS/RFS, FQ qdisc & Ring Buffer Tuning
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${KTO_NIC_TUNE_SCRIPT}
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    unit_updated="$ROOT_FILE_UPDATED"
+
+    if (( unit_updated == 1 )) && command_exists systemctl; then
+        cmd "${SUDO[@]}" systemctl daemon-reload || true
+    fi
+    if command_exists systemctl; then
+        cmd "${SUDO[@]}" systemctl enable "$KTO_NIC_TUNE_SERVICE" || true
+    fi
+    if [[ "${KTO_NIC_TUNE_SKIP_APPLY:-0}" != "1" ]] && "${SUDO[@]}" test -x "$KTO_NIC_TUNE_SCRIPT" 2>/dev/null; then
+        cmd "${SUDO[@]}" "$KTO_NIC_TUNE_SCRIPT" || true
+    fi
+    (( script_updated == 1 || unit_updated == 1 )) && ok "NIC tune: RPS/RFS + fq + rings настроены" || true
+}
+
 opt_network_limits() {
-    local sock_def sock_max tcp_rdef tcp_wdef tcp_max optmem_max
+    local sock_def sock_max tcp_rdef tcp_wdef tcp_max optmem_max mem_mb tcp_max_orphans rfs_entries
     opt_dns_guard
     opt_ipv6_mode_guard
     cleanup_superseded_kto_files
 
     IFS=$'\t' read -r sock_def sock_max tcp_rdef tcp_wdef tcp_max optmem_max < <(network_buffer_values)
+    mem_mb="$(memory_total_mb)"
+    [[ "$mem_mb" =~ ^[0-9]+$ ]] || mem_mb=0
+    if (( mem_mb >= 4096 )); then
+        tcp_max_orphans=262144
+    else
+        tcp_max_orphans=65536
+    fi
+    if (( mem_mb > 0 && mem_mb < 3072 )); then
+        rfs_entries=32768
+    else
+        rfs_entries=65536
+    fi
 
+    cmd "${SUDO[@]}" modprobe sch_fq || true
     cmd "${SUDO[@]}" modprobe tcp_bbr || true
     write_root_file "$KTO_TUNING_SYSCTL_CONF" <<EOF
 fs.file-max = 2097152
+fs.nr_open = 2097152
+fs.inotify.max_user_instances = 8192
+fs.inotify.max_user_watches = 524288
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.core.somaxconn = 65535
 net.core.netdev_max_backlog = 65536
+net.core.netdev_budget = 600
+net.core.netdev_budget_usecs = 8000
+net.core.dev_weight = 128
+net.core.rps_sock_flow_entries = ${rfs_entries}
 net.ipv4.tcp_max_syn_backlog = 262144
 net.ipv4.tcp_max_tw_buckets = 1440000
+net.ipv4.tcp_max_orphans = ${tcp_max_orphans}
 net.ipv4.tcp_fin_timeout = 15
 net.ipv4.tcp_tw_reuse = 1
 net.ipv4.tcp_syncookies = 1
@@ -5476,6 +6181,12 @@ net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_no_metrics_save = 1
+net.ipv4.tcp_notsent_lowat = 131072
+net.ipv4.tcp_orphan_retries = 1
+net.ipv4.tcp_retries2 = 8
+net.ipv4.tcp_syn_retries = 3
+net.ipv4.tcp_synack_retries = 2
+net.ipv4.tcp_rfc1337 = 1
 net.ipv4.ip_local_port_range = 10000 65535
 net.ipv4.tcp_keepalive_time = 600
 net.ipv4.tcp_keepalive_intvl = 30
@@ -5491,11 +6202,7 @@ net.ipv4.tcp_rmem = 4096 ${tcp_rdef} ${tcp_max}
 net.ipv4.tcp_wmem = 4096 ${tcp_wdef} ${tcp_max}
 EOF
     configure_conntrack_capacity || return 1
-    if command_exists flock && "${SUDO[@]}" mkdir -p /run/lock >/dev/null 2>&1; then
-        cmd "${SUDO[@]}" flock -w 30 "${KTO_SYSCTL_LOCK_FILE:-/run/lock/kto-sysctl.lock}" sysctl --system || true
-    else
-        cmd "${SUDO[@]}" sysctl --system || true
-    fi
+    run_sysctl_locked --system || true
 
     write_root_file "$KTO_LIMITS_CONF" <<'EOF'
 * soft nofile 1048576
@@ -5513,7 +6220,7 @@ EOF
 DefaultLimitNOFILE=1048576
 EOF
     cmd "${SUDO[@]}" systemctl daemon-reload || true
-    if [[ "$MACHINE_MODE" == "node" ]]; then
+    if [[ "$MACHINE_MODE" == "node" || "$MACHINE_MODE" == "whitelist" ]]; then
         echo 'GOVERNOR="performance"' | "${SUDO[@]}" tee /etc/default/cpufrequtils >> "$LOG_FILE" 2>&1 || true
         cmd "${SUDO[@]}" systemctl enable --now chrony || true
         if (( $(cpu_count) > 1 )); then
@@ -5522,106 +6229,405 @@ EOF
             echo "irqbalance skipped: single CPU" >> "$LOG_FILE"
         fi
         cmd "${SUDO[@]}" systemctl restart cpufrequtils || true
+        apply_cpu_performance_governor
+        opt_nic_tune || true
     fi
+}
+
+ufw_status_rule_denied_out() {
+    local rule="$1"
+    awk -v rule="$rule" '
+        $0 !~ /\(v6\)/ && $1 == rule {
+            for (i = 2; i <= NF; i++) {
+                if ($i == "DENY" && $(i + 1) == "OUT") found = 1
+            }
+        }
+        END { exit found ? 0 : 1 }
+    '
+}
+
+opt_block_smtp() {
+    local status_file="${1:-}" tmp_status="" port proto
+    [[ "${KTO_BLOCK_SMTP:-1}" == "1" ]] || return 0
+    [[ "$MACHINE_MODE" == "node" || "$MACHINE_MODE" == "whitelist" ]] || return 0
+    command_exists ufw || return 0
+
+    if [[ -z "$status_file" || ! -r "$status_file" ]]; then
+        tmp_status="$(mktemp)"
+        "${SUDO[@]}" ufw status > "$tmp_status" 2>/dev/null || true
+        status_file="$tmp_status"
+    fi
+    for port in 25 465 587 2525; do
+        for proto in tcp udp; do
+            if ! ufw_status_rule_denied_out "${port}/${proto}" < "$status_file"; then
+                cmd "${SUDO[@]}" ufw deny out proto "$proto" to any port "$port" comment 'kto-block-smtp' || true
+                printf '%s/%s DENY OUT Anywhere # kto-block-smtp\n' "$port" "$proto" >> "$status_file"
+            fi
+        done
+    done
+    [[ -z "$tmp_status" ]] || rm -f "$tmp_status"
+}
+
+opt_ufw_logging_off() {
+    [[ "${KTO_UFW_LOGGING:-off}" == "off" ]] || return 0
+    command_exists ufw || return 0
+    if ! "${SUDO[@]}" ufw status verbose 2>/dev/null | grep -Eqi '^Logging:[[:space:]]*off'; then
+        cmd "${SUDO[@]}" ufw logging off || true
+    fi
+}
+
+disable_haproxy_fastpath() {
+    if "${SUDO[@]}" test -x "$HAPROXY_FASTPATH_SCRIPT" 2>/dev/null; then
+        cmd "${SUDO[@]}" "$HAPROXY_FASTPATH_SCRIPT" clear || true
+    fi
+    if command_exists systemctl && "${SUDO[@]}" systemctl is-enabled --quiet "$HAPROXY_FASTPATH_SERVICE" 2>/dev/null; then
+        cmd "${SUDO[@]}" systemctl disable "$HAPROXY_FASTPATH_SERVICE" || true
+    fi
+}
+
+opt_haproxy_fastpath() {
+    local script_updated=0 unit_updated=0
+    if [[ "${KTO_HAPROXY_FASTPATH:-1}" != "1" ]] || [[ "$MACHINE_MODE" != "whitelist" ]]; then
+        return 0
+    fi
+    if mobile443_lte_configured; then
+        echo "HAProxy fastpath skipped: mobile443 LTE filter is active" >> "$LOG_FILE"
+        disable_haproxy_fastpath || true
+        return 0
+    fi
+    if ! "${SUDO[@]}" test -s "$HAPROXY_CONFIG_FILE" 2>/dev/null; then
+        return 0
+    fi
+
+    cmd "${SUDO[@]}" mkdir -p "$(dirname "$HAPROXY_FASTPATH_SCRIPT")" "$(dirname "$HAPROXY_FASTPATH_UNIT")" || true
+    write_root_file_mode_if_changed 0755 "$HAPROXY_FASTPATH_SCRIPT" <<EOF
+#!/usr/bin/env bash
+set -Eeuo pipefail
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+CONFIG="\${KTO_HAPROXY_CONFIG:-${HAPROXY_CONFIG_FILE}}"
+MOBILE443_CFG="\${KTO_MOBILE443_CONFIG:-${MOBILE443_CONFIG}}"
+SSH_PORT_FILE="\${KTO_SSH_PORT_FILE:-${KTO_SSH_PORT_FILE}}"
+ACTION="\${1:-apply}"
+
+command -v iptables >/dev/null 2>&1 || exit 0
+iptables -t raw -L -n >/dev/null 2>&1 || exit 0
+
+clear_rules() {
+    # Remove raw NOTRACK hooks BEFORE removing filter KTO_FAST_IN so untracked packets are never dropped.
+    while iptables -t raw -C PREROUTING -j KTO_RAW_PRE >/dev/null 2>&1; do
+        iptables -t raw -D PREROUTING -j KTO_RAW_PRE >/dev/null 2>&1 || break
+    done
+    while iptables -t raw -C OUTPUT -j KTO_RAW_OUT >/dev/null 2>&1; do
+        iptables -t raw -D OUTPUT -j KTO_RAW_OUT >/dev/null 2>&1 || break
+    done
+    iptables -t raw -F KTO_RAW_PRE >/dev/null 2>&1 || true
+    iptables -t raw -X KTO_RAW_PRE >/dev/null 2>&1 || true
+    iptables -t raw -F KTO_RAW_OUT >/dev/null 2>&1 || true
+    iptables -t raw -X KTO_RAW_OUT >/dev/null 2>&1 || true
+
+    while iptables -t filter -C INPUT -j KTO_FAST_IN >/dev/null 2>&1; do
+        iptables -t filter -D INPUT -j KTO_FAST_IN >/dev/null 2>&1 || break
+    done
+    iptables -t filter -F KTO_FAST_IN >/dev/null 2>&1 || true
+    iptables -t filter -X KTO_FAST_IN >/dev/null 2>&1 || true
+}
+
+if [[ "\$ACTION" == "clear" || "\$ACTION" == "disable" || "\$ACTION" == "stop" ]]; then
+    clear_rules
+    exit 0
+fi
+
+if [[ -s "\$MOBILE443_CFG" ]] && grep -Eq '^ENABLE_MOBILE_ALLOW=(true|"true")\$' "\$MOBILE443_CFG" 2>/dev/null; then
+    clear_rules
+    exit 0
+fi
+[[ -s "\$CONFIG" ]] || { clear_rules; exit 0; }
+
+SSH_PORTS="\$( {
+    [[ -r "\$SSH_PORT_FILE" ]] && awk 'NR == 1 && \$1 ~ /^[0-9]+\$/ {print \$1}' "\$SSH_PORT_FILE" 2>/dev/null || true
+    if command -v sshd >/dev/null 2>&1; then
+        sshd -T 2>/dev/null | awk '/^port / && \$2 ~ /^[0-9]+\$/ {print \$2}' || true
+    fi
+} | awk '\$1 ~ /^[0-9]+\$/ && !seen[\$1]++ {print \$1}' | paste -sd ',' - )"
+
+PARSED="\$(awk -v ssh_csv="\$SSH_PORTS" '
+    BEGIN {
+        n = split(ssh_csv, sp, ",")
+        for (i = 1; i <= n; i++) if (sp[i] != "") ssh[sp[i]] = 1
+    }
+    function is_ipv4(s) {
+        return (s ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}\$/)
+    }
+    function add_pair(kind, ip, port) {
+        if (port !~ /^[0-9]+\$/) return
+        port = port + 0
+        if (port < 1 || port > 65535) return
+        if (kind == "F" && (port in ssh)) return
+        if (ip == "127.0.0.1" || ip == "localhost" || ip == "::1") return
+        if (ip == "" || ip == "*" || ip == "0.0.0.0") ip = "*"
+        else if (!is_ipv4(ip)) return
+        key = kind "\t" ip "\t" port
+        if (!seen[key]++) print key
+    }
+    /^[[:space:]]*#/ || NF == 0 { next }
+    \$1 == "frontend" || \$1 == "backend" || \$1 == "listen" || \$1 == "global" || \$1 == "defaults" {
+        section = \$1
+        next
+    }
+    (section == "frontend" || section == "listen") && \$1 == "bind" {
+        c = split(\$2, eps, ",")
+        for (i = 1; i <= c; i++) {
+            ep = eps[i]
+            gsub(/^"|"\$/, "", ep)
+            if (ep ~ /^(unix@|abns@|fd@)/) continue
+            if (ep ~ /^\[/) continue
+            if (ep ~ /^[0-9]+\$/) {
+                add_pair("F", "*", ep)
+            } else {
+                p = ep; sub(/^.*:/, "", p); sub(/[^0-9].*\$/, "", p)
+                h = ep; sub(/:[^:]*\$/, "", h)
+                add_pair("F", h, p)
+            }
+        }
+    }
+    (section == "backend" || section == "listen") && \$1 == "server" && NF >= 3 {
+        ep = \$3
+        gsub(/^"|"\$/, "", ep)
+        if (ep ~ /^\[/) next
+        p = ep; sub(/^.*:/, "", p); sub(/[^0-9].*\$/, "", p)
+        h = ep; sub(/:[^:]*\$/, "", h)
+        if (is_ipv4(h)) add_pair("B", h, p)
+    }
+' "\$CONFIG" | LC_ALL=C sort -t \$'\t' -k1,1 -k2,2 -k3,3n)"
+
+if [[ -z "\$PARSED" ]]; then
+    clear_rules
+    exit 0
+fi
+
+# Verify CT --notrack target support before modifying chains
+iptables -t raw -N KTO_RAW_PRE >/dev/null 2>&1 || true
+iptables -t raw -N KTO_RAW_OUT >/dev/null 2>&1 || true
+iptables -t filter -N KTO_FAST_IN >/dev/null 2>&1 || true
+
+iptables -t raw -N KTO_RAW_PROBE >/dev/null 2>&1 || true
+iptables -t raw -F KTO_RAW_PROBE >/dev/null 2>&1 || true
+if ! iptables -t raw -A KTO_RAW_PROBE -p tcp --dport 443 -j CT --notrack >/dev/null 2>&1; then
+    iptables -t raw -F KTO_RAW_PROBE >/dev/null 2>&1 || true
+    iptables -t raw -X KTO_RAW_PROBE >/dev/null 2>&1 || true
+    clear_rules
+    exit 0
+fi
+iptables -t raw -F KTO_RAW_PROBE >/dev/null 2>&1 || true
+iptables -t raw -X KTO_RAW_PROBE >/dev/null 2>&1 || true
+
+# Group ports per (kind, ip) into comma-separated chunks of at most 15 ports (iptables multiport limit)
+CHUNKS="\$(awk -F '\t' '
+    {
+        g = \$1 "\t" \$2
+        cnt[g]++
+        buf[g] = (cnt[g] == 1 ? \$3 : buf[g] "," \$3)
+        if (cnt[g] == 15) {
+            print g "\t" buf[g]
+            cnt[g] = 0
+            buf[g] = ""
+        }
+    }
+    END {
+        for (g in cnt) if (cnt[g] > 0) print g "\t" buf[g]
+    }
+' <<< "\$PARSED" | LC_ALL=C sort)"
+
+# 1. Populate filter KTO_FAST_IN and hook INPUT 1 FIRST
+iptables -t filter -F KTO_FAST_IN
+while IFS=\$'\\t' read -r kind ip chunk; do
+    [[ -n "\$chunk" ]] || continue
+    if [[ "\$kind" == "F" ]]; then
+        if [[ "\$ip" == "*" ]]; then
+            iptables -t filter -A KTO_FAST_IN -p tcp -m multiport --dports "\$chunk" -j ACCEPT
+        else
+            iptables -t filter -A KTO_FAST_IN -d "\$ip" -p tcp -m multiport --dports "\$chunk" -j ACCEPT
+        fi
+    else
+        iptables -t filter -A KTO_FAST_IN -s "\$ip" -p tcp -m multiport --sports "\$chunk" -j ACCEPT
+    fi
+done <<< "\$CHUNKS"
+if ! iptables -t filter -C INPUT -j KTO_FAST_IN >/dev/null 2>&1; then
+    iptables -t filter -I INPUT 1 -j KTO_FAST_IN
+fi
+
+# 2. Populate raw NOTRACK chains and hook PREROUTING/OUTPUT
+iptables -t raw -F KTO_RAW_PRE
+iptables -t raw -F KTO_RAW_OUT
+while IFS=\$'\\t' read -r kind ip chunk; do
+    [[ -n "\$chunk" ]] || continue
+    if [[ "\$kind" == "F" ]]; then
+        if [[ "\$ip" == "*" ]]; then
+            iptables -t raw -A KTO_RAW_PRE -p tcp -m multiport --dports "\$chunk" -j CT --notrack
+            iptables -t raw -A KTO_RAW_OUT -p tcp -m multiport --sports "\$chunk" -j CT --notrack
+        else
+            iptables -t raw -A KTO_RAW_PRE -d "\$ip" -p tcp -m multiport --dports "\$chunk" -j CT --notrack
+            iptables -t raw -A KTO_RAW_OUT -s "\$ip" -p tcp -m multiport --sports "\$chunk" -j CT --notrack
+        fi
+    else
+        iptables -t raw -A KTO_RAW_OUT -d "\$ip" -p tcp -m multiport --dports "\$chunk" -j CT --notrack
+        iptables -t raw -A KTO_RAW_PRE -s "\$ip" -p tcp -m multiport --sports "\$chunk" -j CT --notrack
+    fi
+done <<< "\$CHUNKS"
+if ! iptables -t raw -C PREROUTING -j KTO_RAW_PRE >/dev/null 2>&1; then
+    iptables -t raw -I PREROUTING 1 -j KTO_RAW_PRE
+fi
+if ! iptables -t raw -C OUTPUT -j KTO_RAW_OUT >/dev/null 2>&1; then
+    iptables -t raw -I OUTPUT 1 -j KTO_RAW_OUT
+fi
+EOF
+    script_updated="$ROOT_FILE_UPDATED"
+
+    write_root_file_if_changed "$HAPROXY_FASTPATH_UNIT" <<EOF
+[Unit]
+Description=KTO HAProxy stateless NOTRACK fastpath
+After=ufw.service network-online.target haproxy.service
+Wants=network-online.target
+ConditionPathExists=${HAPROXY_CONFIG_FILE}
+
+[Service]
+Type=oneshot
+ExecStart=${HAPROXY_FASTPATH_SCRIPT} apply
+ExecStop=${HAPROXY_FASTPATH_SCRIPT} clear
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    unit_updated="$ROOT_FILE_UPDATED"
+
+    if (( unit_updated == 1 )) && command_exists systemctl; then
+        cmd "${SUDO[@]}" systemctl daemon-reload || true
+    fi
+    if command_exists systemctl; then
+        cmd "${SUDO[@]}" systemctl enable "$HAPROXY_FASTPATH_SERVICE" || true
+    fi
+    if [[ "${KTO_HAPROXY_FASTPATH_SKIP_APPLY:-0}" != "1" ]] && "${SUDO[@]}" test -x "$HAPROXY_FASTPATH_SCRIPT" 2>/dev/null; then
+        cmd "${SUDO[@]}" "$HAPROXY_FASTPATH_SCRIPT" apply || true
+    fi
+    (( script_updated == 1 || unit_updated == 1 )) && ok "HAProxy fastpath (NOTRACK) настроен" || true
 }
 
 opt_firewall() {
     local ssh_port="$1"
-    local anti_rules routes_file ports_file ufw_status_file port ufw_was_active=0
-    anti_rules="$(antiscanner_rules_count)"
-    routes_file="$(mktemp)"
-    ports_file="$(mktemp)"
-    ufw_status_file="$(mktemp)"
+    (
+        local anti_rules routes_file ports_file ufw_status_file port ufw_was_active=0 ufw_locked=0
+        routes_file="$(mktemp)"
+        ports_file="$(mktemp)"
+        ufw_status_file="$(mktemp)"
+        trap 'if (( ufw_locked == 1 )); then flock -u 8 2>/dev/null || true; exec 8>&- 2>/dev/null || true; fi; rm -f "$routes_file" "$ports_file" "$ufw_status_file"' EXIT
 
-    ufw_active && ufw_was_active=1 || true
+        anti_rules="$(antiscanner_rules_count)"
+        ufw_active && ufw_was_active=1 || true
 
-    if managed_ssh_changes_enabled; then
-        if [[ "${KTO_UFW_RESET:-0}" == "1" ]]; then
-            cmd "${SUDO[@]}" ufw --force reset
-        elif [[ "$anti_rules" =~ ^[0-9]+$ && "$anti_rules" -gt 0 ]]; then
-            echo "ufw reset skipped: preserving AntiScanner rules ($anti_rules)" >> "$LOG_FILE"
-        else
-            echo "ufw reset skipped: preserving existing rules" >> "$LOG_FILE"
+        if command_exists flock && "${SUDO[@]}" mkdir -p "$(dirname "$KTO_UFW_LOCK_FILE")" >/dev/null 2>&1; then
+            if exec 8>"$KTO_UFW_LOCK_FILE" 2>/dev/null && flock -w 120 8; then
+                ufw_locked=1
+            fi
         fi
-        cmd "${SUDO[@]}" ufw default deny incoming
-        cmd "${SUDO[@]}" ufw default allow outgoing
-        ensure_global_ssh_ufw_rule "$ssh_port"
-        if [[ "$ssh_port" != "22" ]]; then
-            remove_ufw_allow_rules_for_port 22
+
+        if managed_ssh_changes_enabled; then
+            if [[ "${KTO_UFW_RESET:-0}" == "1" ]]; then
+                cmd "${SUDO[@]}" ufw --force reset
+            elif [[ "$anti_rules" =~ ^[0-9]+$ && "$anti_rules" -gt 0 ]]; then
+                echo "ufw reset skipped: preserving AntiScanner rules ($anti_rules)" >> "$LOG_FILE"
+            else
+                echo "ufw reset skipped: preserving existing rules" >> "$LOG_FILE"
+            fi
+            cmd "${SUDO[@]}" ufw default deny incoming
+            cmd "${SUDO[@]}" ufw default allow outgoing
             ensure_global_ssh_ufw_rule "$ssh_port"
+            if [[ "$ssh_port" != "22" ]]; then
+                remove_ufw_allow_rules_for_port 22
+                ensure_global_ssh_ufw_rule "$ssh_port"
+            fi
+        else
+            echo "node/GCloud: UFW reset/defaults and SSH rules preserved" >> "$LOG_FILE"
         fi
-    else
-        echo "node/GCloud: UFW reset/defaults and SSH rules preserved" >> "$LOG_FILE"
-    fi
-    local haproxy_routes_unparsed=0
-    extract_haproxy_routes "$HAPROXY_CONFIG_FILE" > "$routes_file"
-    if "${SUDO[@]}" test -s "$HAPROXY_CONFIG_FILE" 2>/dev/null && [[ ! -s "$routes_file" ]]; then
-        haproxy_routes_unparsed=1
-        warn "HAProxy config ${HAPROXY_CONFIG_FILE} не распознан; дополнительные порты HAProxy в UFW оставлены без изменений."
-    fi
-    haproxy_listener_ports "$routes_file" > "$ports_file"
-    "${SUDO[@]}" ufw status > "$ufw_status_file" 2>/dev/null || true
-    if [[ "$MACHINE_MODE" == "whitelist" ]]; then
-        if [[ -s "$ports_file" ]]; then
-            while IFS= read -r port; do
-                if ! ufw_status_rule_open_to_any "${port}/tcp" < "$ufw_status_file"; then
-                    cmd "${SUDO[@]}" ufw allow "${port}/tcp"
-                    printf '%s/tcp ALLOW IN Anywhere\n' "$port" >> "$ufw_status_file"
+        local haproxy_routes_unparsed=0
+        extract_haproxy_routes "$HAPROXY_CONFIG_FILE" > "$routes_file" || true
+        if "${SUDO[@]}" test -s "$HAPROXY_CONFIG_FILE" 2>/dev/null && [[ ! -s "$routes_file" ]]; then
+            haproxy_routes_unparsed=1
+            warn "HAProxy config ${HAPROXY_CONFIG_FILE} не распознан; дополнительные порты HAProxy в UFW оставлены без изменений."
+        fi
+        haproxy_listener_ports "$routes_file" > "$ports_file" || true
+        "${SUDO[@]}" ufw status > "$ufw_status_file" 2>/dev/null || true
+        if [[ "$MACHINE_MODE" == "whitelist" ]]; then
+            if [[ -s "$ports_file" ]]; then
+                while IFS= read -r port; do
+                    if ! ufw_status_rule_open_to_any "${port}/tcp" < "$ufw_status_file"; then
+                        cmd "${SUDO[@]}" ufw allow "${port}/tcp"
+                        printf '%s/tcp ALLOW IN Anywhere\n' "$port" >> "$ufw_status_file"
+                    fi
+                done < "$ports_file"
+            else
+                if ! ufw_status_rule_open_to_any "443/tcp" < "$ufw_status_file"; then
+                    cmd "${SUDO[@]}" ufw allow 443/tcp
+                    printf '443/tcp ALLOW IN Anywhere\n' >> "$ufw_status_file"
                 fi
-            done < "$ports_file"
+            fi
         else
             if ! ufw_status_rule_open_to_any "443/tcp" < "$ufw_status_file"; then
                 cmd "${SUDO[@]}" ufw allow 443/tcp
                 printf '443/tcp ALLOW IN Anywhere\n' >> "$ufw_status_file"
             fi
+            if [[ -s "$ports_file" ]]; then
+                while IFS= read -r port; do
+                    [[ "$port" == "443" ]] && continue
+                    if ! ufw_status_rule_open_to_any "${port}/tcp" < "$ufw_status_file"; then
+                        cmd "${SUDO[@]}" ufw allow "${port}/tcp"
+                        printf '%s/tcp ALLOW IN Anywhere\n' "$port" >> "$ufw_status_file"
+                    fi
+                done < "$ports_file"
+            fi
         fi
-    else
-        if ! ufw_status_rule_open_to_any "443/tcp" < "$ufw_status_file"; then
-            cmd "${SUDO[@]}" ufw allow 443/tcp
-            printf '443/tcp ALLOW IN Anywhere\n' >> "$ufw_status_file"
+        if [[ "$MACHINE_MODE" == "node" ]]; then
+            if ! ufw_status_rule_open_to_any "443/udp" < "$ufw_status_file"; then
+                cmd "${SUDO[@]}" ufw allow 443/udp
+            fi
+            if ! ufw_status_rule_open_to_any "${NODE_PORT}/tcp" < "$ufw_status_file"; then
+                cmd "${SUDO[@]}" ufw allow "${NODE_PORT}/tcp"
+            fi
+        else
+            cmd "${SUDO[@]}" ufw --force delete allow 443/udp || true
+            if (( haproxy_routes_unparsed == 0 )) && ! grep -Fqx "$NODE_PORT" "$ports_file"; then
+                cmd "${SUDO[@]}" ufw --force delete allow "${NODE_PORT}/tcp" || true
+            fi
         fi
-        if [[ -s "$ports_file" ]]; then
-            while IFS= read -r port; do
-                [[ "$port" == "443" ]] && continue
-                if ! ufw_status_rule_open_to_any "${port}/tcp" < "$ufw_status_file"; then
-                    cmd "${SUDO[@]}" ufw allow "${port}/tcp"
-                    printf '%s/tcp ALLOW IN Anywhere\n' "$port" >> "$ufw_status_file"
-                fi
-            done < "$ports_file"
+        if (( ufw_was_active == 1 )) || managed_ssh_changes_enabled; then
+            opt_block_smtp "$ufw_status_file" || true
+            opt_ufw_logging_off || true
         fi
-    fi
-    if [[ "$MACHINE_MODE" == "node" ]]; then
-        if ! ufw_status_rule_open_to_any "443/udp" < "$ufw_status_file"; then
-            cmd "${SUDO[@]}" ufw allow 443/udp
+        if managed_ssh_changes_enabled; then
+            cmd "${SUDO[@]}" ufw --force enable
+        elif (( ufw_was_active == 1 )); then
+            cmd "${SUDO[@]}" ufw reload || true
+        else
+            warn "Режим node: UFW оставлен выключенным, SSH и firewall defaults не менялись"
         fi
-        if ! ufw_status_rule_open_to_any "${NODE_PORT}/tcp" < "$ufw_status_file"; then
-            cmd "${SUDO[@]}" ufw allow "${NODE_PORT}/tcp"
+        # Release UFW lock before invoking guards/helpers that may acquire it themselves.
+        if (( ufw_locked == 1 )); then
+            flock -u 8 2>/dev/null || true
+            exec 8>&- 2>/dev/null || true
+            ufw_locked=0
         fi
-    else
-        cmd "${SUDO[@]}" ufw --force delete allow 443/udp || true
-        if (( haproxy_routes_unparsed == 0 )) && ! grep -Fqx "$NODE_PORT" "$ports_file"; then
-            cmd "${SUDO[@]}" ufw --force delete allow "${NODE_PORT}/tcp" || true
+        if managed_ssh_changes_enabled; then
+            install_ssh_firewall_guard
         fi
-    fi
-    if managed_ssh_changes_enabled; then
-        cmd "${SUDO[@]}" ufw --force enable
-        install_ssh_firewall_guard
-    elif (( ufw_was_active == 1 )); then
-        cmd "${SUDO[@]}" ufw reload || true
-    else
-        warn "Режим node: UFW оставлен выключенным, SSH и firewall defaults не менялись"
-    fi
-    if ! ensure_haproxy_firewall_guard; then
-        rm -f "$routes_file" "$ports_file" "$ufw_status_file"
-        return 1
-    fi
-    if (( ufw_was_active == 1 )) || managed_ssh_changes_enabled; then
-        if ! repair_haproxy_firewall_rules "$routes_file"; then
-            rm -f "$routes_file" "$ports_file" "$ufw_status_file"
-            return 1
+        ensure_haproxy_firewall_guard || return 1
+        if (( ufw_was_active == 1 )) || managed_ssh_changes_enabled; then
+            repair_haproxy_firewall_rules "$routes_file" || return 1
         fi
-    fi
-    rm -f "$routes_file" "$ports_file" "$ufw_status_file"
+        if [[ "$MACHINE_MODE" == "whitelist" ]] && "${SUDO[@]}" test -s "$HAPROXY_CONFIG_FILE" 2>/dev/null; then
+            opt_haproxy_fastpath || true
+        fi
+    )
 }
 
 opt_haproxy_firewall_final_check() {
@@ -5850,8 +6856,15 @@ system_check_row() {
 }
 
 system_check_join() {
-    local IFS=", "
-    echo "$*"
+    local out="" item
+    for item in "$@"; do
+        if [[ -z "$out" ]]; then
+            out="$item"
+        else
+            out+=", ${item}"
+        fi
+    done
+    printf '%s\n' "$out"
 }
 
 root_file_has_line() {
@@ -5995,7 +7008,8 @@ journald_storage_guard_configured() {
 kto_logrotate_configured() {
     root_file_contains "$KTO_LOGROTATE_CONF" 'size[[:space:]]+10M' &&
         root_file_contains "$KTO_LOGROTATE_CONF" 'rotate[[:space:]]+5' &&
-        root_file_contains "$KTO_LOGROTATE_CONF" 'copytruncate'
+        root_file_contains "$KTO_LOGROTATE_CONF" 'copytruncate' &&
+        root_file_contains "$KTO_LOGROTATE_CONF" 'antiscanner'
 }
 
 docker_log_rotation_configured() {
@@ -6156,7 +7170,7 @@ ensure_haproxy_firewall_guard() {
     [[ -n "$listener_ports" ]] || return 0
 
     if "${SUDO[@]}" test -x "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null &&
-        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v368"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
+        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v369"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
         manager_current=1
     fi
     if "${SUDO[@]}" test -s "$HAPROXY_FIREWALL_UNIT" 2>/dev/null &&
@@ -6169,7 +7183,7 @@ ensure_haproxy_firewall_guard() {
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-KTO_HAPROXY_FIREWALL_BUILD="v368"
+KTO_HAPROXY_FIREWALL_BUILD="v369"
 CONFIG="${KTO_HAPROXY_CONFIG:-/etc/haproxy/haproxy.cfg}"
 
 command -v ufw >/dev/null 2>&1 || exit 0
@@ -6717,6 +7731,18 @@ system_check_storage() {
     else
         system_check_row skip "docker logs" "docker не установлен"
     fi
+
+    local caddyfile="${KTO_SELFSTEAL_CADDYFILE:-/opt/caddy/Caddyfile}"
+    if "${SUDO[@]}" test -s "$caddyfile" 2>/dev/null; then
+        if { "${SUDO[@]}" grep -Fq '# kto-selfsteal-timeouts-v1' "$caddyfile" 2>/dev/null ||
+                "${SUDO[@]}" grep -Eq '^[[:space:]]*timeouts[[:space:]]*\{' "$caddyfile" 2>/dev/null; } &&
+            ! "${SUDO[@]}" grep -Eq '^[[:space:]]*encode[[:space:]]+gzip([[:space:]]|$)' "$caddyfile" 2>/dev/null; then
+            system_check_row ok "selfsteal caddy" "timeouts ok, gzip off"
+        else
+            SYSTEM_CHECK_NEEDS_STORAGE=1
+            system_check_row miss "selfsteal caddy" "нужны timeouts / отключить encode gzip"
+        fi
+    fi
 }
 
 system_check_network_limits() {
@@ -6804,6 +7830,8 @@ system_check_network_limits() {
             "net.netfilter.nf_conntrack_tcp_timeout_established = 10800" || ct_config_ok=0
         root_file_has_line "$KTO_CONNTRACK_SYSCTL_CONF" \
             "net.netfilter.nf_conntrack_tcp_timeout_time_wait = 30" || ct_config_ok=0
+        root_file_has_line "$KTO_CONNTRACK_SYSCTL_CONF" \
+            "net.netfilter.nf_conntrack_udp_timeout = 30" || ct_config_ok=0
         root_file_has_line "$KTO_CONNTRACK_MODPROBE_CONF" \
             "options nf_conntrack hashsize=${ct_buckets}" || ct_config_ok=0
         if (( ct_config_ok == 1 )); then
@@ -6823,6 +7851,7 @@ system_check_network_limits() {
     root_file_has_line "$KTO_TUNING_SYSCTL_CONF" "fs.file-max = 2097152" || sysctl_file_ok=0
     root_file_has_line "$KTO_TUNING_SYSCTL_CONF" "net.ipv4.ip_local_port_range = 10000 65535" || sysctl_file_ok=0
     root_file_has_line "$KTO_TUNING_SYSCTL_CONF" "net.core.rmem_max = ${sock_max}" || sysctl_file_ok=0
+    root_file_has_line "$KTO_TUNING_SYSCTL_CONF" "net.ipv4.tcp_notsent_lowat = 131072" || sysctl_file_ok=0
     if [[ "$sysctl_file_ok" == "1" ]]; then
         system_check_row ok "sysctl file" "$KTO_TUNING_SYSCTL_CONF"
     else
@@ -6841,7 +7870,7 @@ system_check_network_limits() {
         system_check_row miss "limits" "nofile/systemd limits не настроены"
     fi
 
-    if [[ "$MACHINE_MODE" == "node" ]]; then
+    if [[ "$MACHINE_MODE" == "node" || "$MACHINE_MODE" == "whitelist" ]]; then
         [[ "$(service_ok chrony)" == "1" ]] || service_issues+=("chrony")
         root_file_has_line /etc/default/cpufrequtils 'GOVERNOR="performance"' || service_issues+=("cpufrequtils")
         if (( ${#service_issues[@]} == 0 )); then
@@ -6859,6 +7888,14 @@ system_check_network_limits() {
         else
             SYSTEM_CHECK_NEEDS_NETWORK=1
             system_check_row miss "irqbalance" "не active, CPU: ${cpus}"
+        fi
+
+        if "${SUDO[@]}" test -x "$KTO_NIC_TUNE_SCRIPT" 2>/dev/null &&
+            "${SUDO[@]}" systemctl is-enabled --quiet "$KTO_NIC_TUNE_SERVICE" 2>/dev/null; then
+            system_check_row ok "nic tune" "$KTO_NIC_TUNE_SERVICE"
+        else
+            SYSTEM_CHECK_NEEDS_NETWORK=1
+            system_check_row miss "nic tune" "RPS/RFS + fq + rings не настроены"
         fi
     fi
 }
@@ -6940,6 +7977,31 @@ system_check_firewall() {
             system_check_row miss "ufw rules" "лишние: $(system_check_join "${extra[@]}")"
         fi
     fi
+    if [[ "$MACHINE_MODE" == "node" || "$MACHINE_MODE" == "whitelist" ]] && ufw_active; then
+        if [[ "${KTO_BLOCK_SMTP:-1}" == "1" ]]; then
+            local smtp_missing=0 smtp_port smtp_proto
+            for smtp_port in 25 465 587 2525; do
+                for smtp_proto in tcp udp; do
+                    ufw_status_rule_denied_out "${smtp_port}/${smtp_proto}" < "$ufw_status_file" || smtp_missing=1
+                done
+            done
+            if (( smtp_missing == 0 )); then
+                system_check_row ok "smtp block" "25/465/587/2525 out denied"
+            else
+                SYSTEM_CHECK_NEEDS_FIREWALL=1
+                system_check_row miss "smtp block" "нет исходящего блока SMTP (анти-спам)"
+            fi
+        fi
+        if [[ "${KTO_UFW_LOGGING:-off}" == "off" ]]; then
+            if "${SUDO[@]}" ufw status verbose 2>/dev/null | grep -Eqi '^Logging:[[:space:]]*off'; then
+                system_check_row ok "ufw logging" "off"
+            else
+                SYSTEM_CHECK_NEEDS_FIREWALL=1
+                system_check_row warn "ufw logging" "включён (риск роста /var/log/ufw.log)"
+            fi
+        fi
+    fi
+
     rm -f "$routes_file" "$ports_file" "$ufw_status_file"
 }
 
@@ -7421,13 +8483,21 @@ harden_selfsteal_caddy() {
     local caddyfile="${KTO_SELFSTEAL_CADDYFILE:-/opt/caddy/Caddyfile}"
     local container="${KTO_SELFSTEAL_CADDY_CONTAINER:-caddy-selfsteal}"
     local marker="# kto-selfsteal-timeouts-v1"
+    local has_timeouts=0 has_gzip=0
     local tmp backup
 
     if ! "${SUDO[@]}" test -s "$caddyfile" 2>/dev/null; then
         warn "SelfSteal Caddyfile не найден, HTTP-таймауты не применены"
         return 0
     fi
-    if "${SUDO[@]}" grep -Fq "$marker" "$caddyfile" 2>/dev/null; then
+    if "${SUDO[@]}" grep -Fq "$marker" "$caddyfile" 2>/dev/null ||
+        "${SUDO[@]}" grep -Eq '^[[:space:]]*timeouts[[:space:]]*\{' "$caddyfile" 2>/dev/null; then
+        has_timeouts=1
+    fi
+    if "${SUDO[@]}" grep -Eq '^[[:space:]]*encode[[:space:]]+gzip([[:space:]]|$)' "$caddyfile" 2>/dev/null; then
+        has_gzip=1
+    fi
+    if (( has_timeouts == 1 && has_gzip == 0 )); then
         ok "SelfSteal Caddy: защитные таймауты уже применены"
         return 0
     fi
@@ -7435,24 +8505,31 @@ harden_selfsteal_caddy() {
     stage "Добавляю безопасные таймауты SelfSteal Caddy"
     tmp="$(mktemp)"
     backup="${caddyfile}.kto.bak"
-    if ! "${SUDO[@]}" awk -v marker="$marker" '
-        !inserted && $0 ~ /^[[:space:]]*servers[[:space:]]*[{][[:space:]]*$/ {
-            print
-            print "\t\t" marker
-            print "\t\ttimeouts {"
-            print "\t\t\tread_header 5s"
-            print "\t\t\tidle 15s"
-            print "\t\t}"
-            print "\t\tmax_header_size 64KB"
-            inserted = 1
-            next
-        }
-        { print }
-        END { if (!inserted) exit 42 }
-    ' "$caddyfile" > "$tmp"; then
-        rm -f "$tmp"
-        fail "Не нашёл глобальный servers-блок в $caddyfile"
-        return 1
+    if (( has_timeouts == 0 )); then
+        if ! "${SUDO[@]}" awk -v marker="$marker" '
+            !inserted && $0 ~ /^[[:space:]]*servers[[:space:]]*[{][[:space:]]*$/ {
+                print
+                print "\t\t" marker
+                print "\t\ttimeouts {"
+                print "\t\t\tread_header 5s"
+                print "\t\t\tidle 15s"
+                print "\t\t}"
+                print "\t\tmax_header_size 64KB"
+                inserted = 1
+                next
+            }
+            { print }
+            END { if (!inserted) exit 42 }
+        ' "$caddyfile" > "$tmp"; then
+            rm -f "$tmp"
+            fail "Не нашёл глобальный servers-блок в $caddyfile"
+            return 1
+        fi
+    else
+        "${SUDO[@]}" cat "$caddyfile" > "$tmp"
+    fi
+    if (( has_gzip == 1 )); then
+        sed -i -E 's/^([[:space:]]*)(encode[[:space:]]+gzip([[:space:]].*)?)$/\1# \2 (disabled by kto-opt)/' "$tmp"
     fi
 
     "${SUDO[@]}" cp -a "$caddyfile" "$backup" >> "$LOG_FILE" 2>&1
@@ -7689,7 +8766,7 @@ speedtest_live_status() {
     [[ -n "$server" ]] && printf ' | server: %.36s' "$server"
     [[ -n "$latency" ]] && printf ' | ping: %s' "$latency"
     [[ -n "$download" ]] && printf ' | down: %s' "$download"
-    [[ -n "$upload" ]] && printf ' | up: %s' "$upload"
+    [[ -n "$upload" ]] && printf ' | up: %s' "$upload" || true
 }
 
 run_speedtest_live() {
@@ -7956,9 +9033,9 @@ install_speedtest() {
             warn "Старый Speedtest в /usr/local/bin не отвечает, удаляю."
             cmd "${SUDO[@]}" rm -f /usr/local/bin/speedtest || true
         fi
-        cmd "${SUDO[@]}" apt-get remove -y speedtest-cli || true
+        cmd "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 remove -y speedtest-cli || true
         if package_installed speedtest && ! speedtest_binary_works /usr/bin/speedtest; then
-            cmd "${SUDO[@]}" apt-get remove -y speedtest || true
+            cmd "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 remove -y speedtest || true
         fi
         cmd "${SUDO[@]}" rm -f /usr/bin/speedtest /usr/local/bin/speedtest || true
 
@@ -11640,10 +12717,25 @@ apply_haproxy_routes_config() {
     fi
 
     cmd "${SUDO[@]}" mkdir -p /etc/systemd/system/haproxy.service.d
+    if write_root_file_if_changed "$HAPROXY_AVAILABILITY_SYSCTL_CONF" <<'EOF'
+# Keep unrelated HAProxy routes online while a configured floating/additional IP is temporarily absent.
+net.ipv4.ip_nonlocal_bind = 1
+EOF
+    then
+        if (( ROOT_FILE_UPDATED == 1 )); then
+            run_sysctl_locked -p "$HAPROXY_AVAILABILITY_SYSCTL_CONF" || true
+        fi
+    fi
     haproxy_nofile="$(haproxy_nofile_limit)"
     if write_root_file_if_changed /etc/systemd/system/haproxy.service.d/99-kto-capacity.conf <<EOF
+[Unit]
+Wants=network-online.target
+After=network-online.target
+
 [Service]
 LimitNOFILE=${haproxy_nofile}
+Restart=on-failure
+RestartSec=3s
 EOF
     then
         capacity_updated="$ROOT_FILE_UPDATED"
@@ -11711,6 +12803,11 @@ EOF
         "${SUDO[@]}" test -s "$HAPROXY_BANDWIDTH_CONFIG" 2>/dev/null; then
         if ! reapply_haproxy_bandwidth_limits; then
             warn "HAProxy работает, но лимиты входных IP не переприменились. Запусти haproxy-limit-status."
+        fi
+    fi
+    if [[ "$MACHINE_MODE" == "whitelist" ]] && "${SUDO[@]}" test -x "$HAPROXY_FASTPATH_SCRIPT" 2>/dev/null; then
+        if ! "${SUDO[@]}" "$HAPROXY_FASTPATH_SCRIPT" apply >> "$LOG_FILE" 2>&1; then
+            warn "HAProxy работает, но правила fastpath (NOTRACK) не обновились."
         fi
     fi
 }
@@ -12281,13 +13378,18 @@ sync_haproxy_firewall() {
     command_exists ufw || return 0
     ufw_active || return 0
 
+    local haproxy_routes_unparsed=0
     if [[ -z "$routes_file" || ! -s "$routes_file" ]]; then
         generated_routes="$(mktemp)"
-        extract_haproxy_routes > "$generated_routes"
+        extract_haproxy_routes > "$generated_routes" || true
         routes_file="$generated_routes"
+        if "${SUDO[@]}" test -s "$HAPROXY_CONFIG_FILE" 2>/dev/null && [[ ! -s "$routes_file" ]]; then
+            haproxy_routes_unparsed=1
+            warn "HAProxy config ${HAPROXY_CONFIG_FILE} не распознан; существующие UFW-порты оставлены без удаления."
+        fi
     fi
     current_ports_file="$(mktemp)"
-    haproxy_listener_ports "$routes_file" > "$current_ports_file"
+    haproxy_listener_ports "$routes_file" > "$current_ports_file" || true
     [[ -n "$previous_routes_file" && -s "$previous_routes_file" ]] && previous_known=1
     if [[ "$MACHINE_MODE" == "whitelist" && "$previous_known" == "0" ]]; then
         ssh_port="$(detect_ssh_port)"
@@ -12295,7 +13397,7 @@ sync_haproxy_firewall() {
     fi
     repair_haproxy_firewall_rules "$routes_file" || failed=$(( failed + 1 ))
 
-    if [[ -n "$previous_routes_file" && -s "$previous_routes_file" ]]; then
+    if (( haproxy_routes_unparsed == 0 )) && [[ -n "$previous_routes_file" && -s "$previous_routes_file" ]]; then
         while IFS=$'\t' read -r port _target _sni _source _maxconn _listen _send_proxy_v2; do
             [[ "$port" =~ ^[0-9]+$ ]] || continue
             [[ -z "${checked_previous_ports[$port]+x}" ]] || continue
@@ -12311,7 +13413,7 @@ sync_haproxy_firewall() {
 
     if [[ "$MACHINE_MODE" == "whitelist" && "$previous_known" == "0" ]]; then
         cmd "${SUDO[@]}" ufw --force delete allow 443/udp || true
-        if ! grep -Fqx "$NODE_PORT" "$current_ports_file"; then
+        if (( haproxy_routes_unparsed == 0 )) && ! grep -Fqx "$NODE_PORT" "$current_ports_file"; then
             cmd "${SUDO[@]}" ufw --force delete allow "${NODE_PORT}/tcp" || true
         fi
     fi
@@ -15107,6 +16209,9 @@ enable_mobile443_lte() {
         fi
     fi
 
+    if "${SUDO[@]}" test -x "$HAPROXY_FASTPATH_SCRIPT" 2>/dev/null; then
+        disable_haproxy_fastpath || true
+    fi
     if ! install_mobile443_manager; then
         return 1
     fi
@@ -16697,6 +17802,26 @@ file_ok() {
 }
 
 antiscanner_rules_count() {
+    local nft_count=0
+    if command_exists nft && "${SUDO[@]}" nft list table inet kto_antiscanner >/dev/null 2>&1; then
+        nft_count="$("${SUDO[@]}" nft list table inet kto_antiscanner 2>/dev/null | awk '
+            /elements = \{/ { in_el = 1; sub(/.*elements = \{/, "") }
+            in_el {
+                done_line = sub(/\}.*/, "")
+                n = split($0, parts, ",")
+                for (i = 1; i <= n; i++) {
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", parts[i])
+                    if (parts[i] != "") count++
+                }
+                if (done_line) in_el = 0
+            }
+            END { print count + 0 }
+        ' || echo 0)"
+        if [[ "$nft_count" =~ ^[0-9]+$ && "$nft_count" -gt 0 ]]; then
+            echo "$nft_count"
+            return 0
+        fi
+    fi
     if command_exists ufw; then
         "${SUDO[@]}" ufw status 2>/dev/null | grep -c 'AntiScanner-Block' || true
     else
@@ -17266,6 +18391,14 @@ main() {
         status) show_status ;;
         network-test|net-test|netcheck|network-check|diag-network|diagnose-network) shift; network_test "$@" || true ;;
         conntrack-fix|fix-conntrack|conntrack-optimize) fix_conntrack_capacity_cli ;;
+        nic-tune|opt-nic) header; need_root; opt_nic_tune ;;
+        haproxy-fastpath|haproxy-notrack)
+            header; require_whitelist_mode; need_root
+            case "${2:-apply}" in
+                off|disable|clear|stop) disable_haproxy_fastpath ;;
+                *) opt_haproxy_fastpath ;;
+            esac
+            ;;
         dpi-test|dpi-detector|tspu-test|tspu) run_dpi_detector "${2:-}" ;;
         dpi-ip-test|dpi-ip|tspu-ip-test|tspu-ip) shift; run_tspu_ip_test "${1:-}" "${2:-}" ;;
         mtr-batch|batch-mtr|multi-mtr|tcp-mtr-batch) shift; run_mtr_batch "$@" ;;

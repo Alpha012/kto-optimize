@@ -143,8 +143,8 @@ ensure_packages() {
     done
     if (( ${#missing[@]} > 0 )); then
         [[ -z "$(dpkg --audit)" ]] || die 'APT/dpkg has unfinished packages. Repair them before installing.'
-        timeout 180 apt-get update
-        timeout 600 apt-get install -y --no-install-recommends "${missing[@]}"
+        timeout 180 env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 update
+        timeout 600 env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y --no-install-recommends "${missing[@]}"
     fi
 }
 

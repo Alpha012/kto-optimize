@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-PUSH_BUILD="v368"
+PUSH_BUILD="v369"
 KTO_SSH_PORT_FILE="${KTO_SSH_PORT_FILE:-/etc/kto-ssh-port}"
 KTO_UFW_LOCK_FILE="${KTO_UFW_LOCK_FILE:-/run/lock/kto-ufw.lock}"
+KTO_SYSCTL_LOCK_FILE="${KTO_SYSCTL_LOCK_FILE:-/run/lock/kto-sysctl.lock}"
 CONFIG="${KTO_STATS_PUSH_CONFIG:-/etc/kto-stats-push.conf}"
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 KTO_FAIL2BAN_SSH_ALLOWLIST_CONF="${KTO_FAIL2BAN_SSH_ALLOWLIST_CONF:-/etc/fail2ban/jail.d/99-kto-ssh-allowlist.local}"
@@ -1842,8 +1843,40 @@ opt_hostname_hosts_configured() {
     ' /etc/hosts
 }
 
+opt_join_comma() {
+    local out="" item
+    for item in "$@"; do
+        if [[ -z "$out" ]]; then
+            out="$item"
+        else
+            out+=", ${item}"
+        fi
+    done
+    printf '%s\n' "$out"
+}
+
+opt_memory_total_mb() {
+    local meminfo="${KTO_MEMINFO_FILE:-/proc/meminfo}"
+    awk '$1 == "MemTotal:" { printf "%d\n", $2 / 1024; found=1; exit } END { if (!found) print 0 }' "$meminfo" 2>/dev/null
+}
+
+opt_network_buffer_values() {
+    local mem_mb sock_def sock_max tcp_rdef tcp_wdef tcp_max optmem_max
+    mem_mb="$(opt_memory_total_mb)"
+    [[ "$mem_mb" =~ ^[0-9]+$ ]] || mem_mb=0
+    if (( mem_mb >= 8192 )); then
+        sock_def=262144; sock_max=67108864; tcp_rdef=131072; tcp_wdef=65536; tcp_max=33554432; optmem_max=1048576
+    elif (( mem_mb >= 3072 )); then
+        sock_def=262144; sock_max=33554432; tcp_rdef=131072; tcp_wdef=65536; tcp_max=16777216; optmem_max=524288
+    else
+        sock_def=131072; sock_max=16777216; tcp_rdef=87380; tcp_wdef=65536; tcp_max=8388608; optmem_max=262144
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$sock_def" "$sock_max" "$tcp_rdef" "$tcp_wdef" "$tcp_max" "$optmem_max"
+}
+
 optimize_check_json() {
     local rows_file cc qdisc sysctl_file_ok limits_ok missing=() service_current host_value
+    local _sock_def sock_max _tcp_rdef _tcp_wdef _tcp_max _optmem_max
     rows_file="$(mktemp)"
 
     host_value="$(hostname 2>/dev/null || echo "-")"
@@ -1862,11 +1895,13 @@ optimize_check_json() {
     fi
 
     sysctl_file_ok=1
+    IFS=$'\t' read -r _sock_def sock_max _tcp_rdef _tcp_wdef _tcp_max _optmem_max < <(opt_network_buffer_values)
     opt_root_file_has_line "$KTO_TUNING_SYSCTL_CONF" "net.ipv4.tcp_congestion_control = bbr" || sysctl_file_ok=0
     opt_root_file_has_line "$KTO_TUNING_SYSCTL_CONF" "net.core.default_qdisc = fq" || sysctl_file_ok=0
     opt_root_file_has_line "$KTO_TUNING_SYSCTL_CONF" "fs.file-max = 2097152" || sysctl_file_ok=0
     opt_root_file_has_line "$KTO_TUNING_SYSCTL_CONF" "net.ipv4.ip_local_port_range = 10000 65535" || sysctl_file_ok=0
-    opt_root_file_has_line "$KTO_TUNING_SYSCTL_CONF" "vm.swappiness = 1" || sysctl_file_ok=0
+    opt_root_file_has_line "$KTO_TUNING_SYSCTL_CONF" "net.core.rmem_max = ${sock_max}" || sysctl_file_ok=0
+    opt_root_file_has_line "$KTO_TUNING_SYSCTL_CONF" "net.ipv4.tcp_notsent_lowat = 131072" || sysctl_file_ok=0
     if [[ "$sysctl_file_ok" == "1" ]]; then
         append_optimize_row "$rows_file" "sysctl_file" "sysctl file" "ok" "$KTO_TUNING_SYSCTL_CONF" "kto tuning profile"
     else
@@ -1891,7 +1926,7 @@ optimize_check_json() {
         if (( ${#missing[@]} == 0 )); then
             append_optimize_row "$rows_file" "node_services" "node services" "ok" "chrony, performance" "chrony, performance"
         else
-            service_current="$(IFS=', '; echo "${missing[*]}")"
+            service_current="$(opt_join_comma "${missing[@]}")"
             append_optimize_row "$rows_file" "node_services" "node services" "miss" "нет: ${service_current}" "chrony, performance"
         fi
     else
@@ -2299,22 +2334,51 @@ optimize_ensure_hostname_hosts() {
 }
 
 optimize_apply_system() {
-    local tmp
+    local tmp sock_def sock_max tcp_rdef tcp_wdef tcp_max optmem_max mem_mb tcp_max_orphans rfs_entries gov_file
     [[ "${EUID:-$(id -u)}" == "0" ]] || return 1
 
     optimize_ensure_hostname_hosts
+    modprobe sch_fq >/dev/null 2>&1 || true
     modprobe tcp_bbr >/dev/null 2>&1 || true
-    mkdir -p /etc/sysctl.d /etc/security/limits.d /etc/systemd/system.conf.d /etc/systemd/user.conf.d 2>/dev/null || true
+    mkdir -p "$(dirname "$KTO_TUNING_SYSCTL_CONF")" "$(dirname "$KTO_LIMITS_CONF")" \
+        "$(dirname "$KTO_SYSTEMD_LIMITS_CONF")" "$(dirname "$KTO_USER_LIMITS_CONF")" 2>/dev/null || true
+
+    if [[ -f /etc/sysctl.d/999-kto-opt.conf ]] &&
+        grep -qs 'KTO Fleet full optimization pack' /etc/sysctl.d/999-kto-opt.conf; then
+        rm -f /etc/sysctl.d/999-kto-opt.conf 2>/dev/null || true
+    fi
+
+    IFS=$'\t' read -r sock_def sock_max tcp_rdef tcp_wdef tcp_max optmem_max < <(opt_network_buffer_values)
+    mem_mb="$(opt_memory_total_mb)"
+    [[ "$mem_mb" =~ ^[0-9]+$ ]] || mem_mb=0
+    if (( mem_mb >= 4096 )); then
+        tcp_max_orphans=262144
+    else
+        tcp_max_orphans=65536
+    fi
+    if (( mem_mb > 0 && mem_mb < 3072 )); then
+        rfs_entries=32768
+    else
+        rfs_entries=65536
+    fi
 
     tmp="$(mktemp)"
-    cat >"$tmp" <<'EOF'
+    cat >"$tmp" <<EOF
 fs.file-max = 2097152
+fs.nr_open = 2097152
+fs.inotify.max_user_instances = 8192
+fs.inotify.max_user_watches = 524288
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.core.somaxconn = 65535
 net.core.netdev_max_backlog = 65536
+net.core.netdev_budget = 600
+net.core.netdev_budget_usecs = 8000
+net.core.dev_weight = 128
+net.core.rps_sock_flow_entries = ${rfs_entries}
 net.ipv4.tcp_max_syn_backlog = 262144
 net.ipv4.tcp_max_tw_buckets = 1440000
+net.ipv4.tcp_max_orphans = ${tcp_max_orphans}
 net.ipv4.tcp_fin_timeout = 15
 net.ipv4.tcp_tw_reuse = 1
 net.ipv4.tcp_syncookies = 1
@@ -2322,24 +2386,33 @@ net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_no_metrics_save = 1
+net.ipv4.tcp_notsent_lowat = 131072
+net.ipv4.tcp_orphan_retries = 1
+net.ipv4.tcp_retries2 = 8
+net.ipv4.tcp_syn_retries = 3
+net.ipv4.tcp_synack_retries = 2
+net.ipv4.tcp_rfc1337 = 1
 net.ipv4.ip_local_port_range = 10000 65535
 net.ipv4.tcp_keepalive_time = 600
 net.ipv4.tcp_keepalive_intvl = 30
 net.ipv4.tcp_keepalive_probes = 5
 net.ipv4.udp_rmem_min = 8192
 net.ipv4.udp_wmem_min = 8192
-net.core.rmem_default = 1048576
-net.core.rmem_max = 67108864
-net.core.wmem_default = 1048576
-net.core.wmem_max = 67108864
-net.core.optmem_max = 1048576
-net.ipv4.tcp_rmem = 4096 1048576 33554432
-net.ipv4.tcp_wmem = 4096 1048576 33554432
-vm.swappiness = 1
+net.core.rmem_default = ${sock_def}
+net.core.rmem_max = ${sock_max}
+net.core.wmem_default = ${sock_def}
+net.core.wmem_max = ${sock_max}
+net.core.optmem_max = ${optmem_max}
+net.ipv4.tcp_rmem = 4096 ${tcp_rdef} ${tcp_max}
+net.ipv4.tcp_wmem = 4096 ${tcp_wdef} ${tcp_max}
 EOF
     install -m 0644 "$tmp" "$KTO_TUNING_SYSCTL_CONF" 2>/dev/null || true
     rm -f "$tmp"
-    sysctl --system >/dev/null 2>&1 || true
+    if command -v flock >/dev/null 2>&1 && mkdir -p "$(dirname "$KTO_SYSCTL_LOCK_FILE")" 2>/dev/null; then
+        flock -w 30 "$KTO_SYSCTL_LOCK_FILE" sysctl --system >/dev/null 2>&1 || true
+    else
+        sysctl --system >/dev/null 2>&1 || true
+    fi
 
     tmp="$(mktemp)"
     cat >"$tmp" <<'EOF'
@@ -2361,7 +2434,7 @@ EOF
     rm -f "$tmp"
 
     if command -v apt-get >/dev/null 2>&1; then
-        DEBIAN_FRONTEND=noninteractive apt-get install -y chrony cpufrequtils >/dev/null 2>&1 || true
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y chrony cpufrequtils >/dev/null 2>&1 || true
     fi
     if command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload >/dev/null 2>&1 || true
@@ -2372,6 +2445,10 @@ EOF
         rm -f "$tmp"
         systemctl restart cpufrequtils >/dev/null 2>&1 || true
     fi
+    for gov_file in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+        [[ -w "$gov_file" ]] || continue
+        printf 'performance\n' > "$gov_file" 2>/dev/null || true
+    done
     return 0
 }
 
@@ -2477,7 +2554,7 @@ apply_collector_update_task() {
     write_update_result "$job_id" "running" "push update started"
     tmp="$(mktemp)"
     err_file="$(mktemp)"
-    if ! curl -fsSL "${raw_base}/scripts/kto-stats-push.sh" -o "$tmp" 2>"$err_file"; then
+    if ! curl -fsSL --connect-timeout 10 --max-time 60 --retry 2 --retry-delay 2 "${raw_base}/scripts/kto-stats-push.sh" -o "$tmp" 2>"$err_file"; then
         message="curl failed: $(tr '\n' ' ' <"$err_file" 2>/dev/null || true)"
         rm -f "$tmp" "$err_file"
         write_update_result "$job_id" "error" "$message"

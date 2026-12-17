@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-MOBILE443_BUILD="v368"
+MOBILE443_BUILD="v369"
 MOBILE443_DIR="/opt/mobile443"
 MOBILE443_CONFIG="${MOBILE443_DIR}/config.conf"
 MOBILE443_CHAIN="FILTER_MOBILE_443"
@@ -128,8 +128,8 @@ ensure_download_tools() {
         print_error "Нужны curl и sha256sum"
         return 1
     fi
-    DEBIAN_FRONTEND=noninteractive apt-get update -y >> "$LOG_FILE" 2>&1 || true
-    DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates coreutils >> "$LOG_FILE" 2>&1
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 update -y >> "$LOG_FILE" 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y curl ca-certificates coreutils >> "$LOG_FILE" 2>&1
 }
 
 download_upstream() {
@@ -138,7 +138,7 @@ download_upstream() {
         print_error "mobile443 разрешено скачивать только по HTTPS"
         return 1
     }
-    if ! curl -fsSL "$MOBILE443_ASN_URL" -o "$destination" >> "$LOG_FILE" 2>&1; then
+    if ! curl -fsSL --connect-timeout 10 --max-time 60 --retry 2 --retry-delay 2 "$MOBILE443_ASN_URL" -o "$destination" >> "$LOG_FILE" 2>&1; then
         print_error "Не удалось скачать mobile443-filter"
         return 1
     fi

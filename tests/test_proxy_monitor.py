@@ -476,9 +476,9 @@ class ProxyMonitorTests(unittest.TestCase):
             {"chat": {"id": -1009999999999}, "from": {"id": 646296998}}, "-1002222222222"
         ))
 
-    def test_kto_sh_wires_proxy_monitor_config_menu_and_build_v368(self):
-        self.assertIn('SCRIPT_BUILD="v368"', KTO)
-        self.assertEqual(collector.COLLECTOR_BUILD, "v368")
+    def test_kto_sh_wires_proxy_monitor_config_menu_and_build_v369(self):
+        self.assertIn('SCRIPT_BUILD="v369"', KTO)
+        self.assertEqual(collector.COLLECTOR_BUILD, "v369")
         for needle in (
             "KTO_COLLECTOR_PROXY_MONITOR_ENABLED",
             "KTO_COLLECTOR_PROXY_BOT_TOKEN",
