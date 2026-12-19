@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Check LF line endings
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import sys
+
+          files = [
+              Path("kto.sh"),
+              Path("tune.sh"),
+              *sorted(Path("scripts").glob("*.sh")),
+              *sorted(Path("scripts").glob("*.py")),
+              *sorted(Path("tests").glob("*.py")),
+          ]
+          bad = [str(p) for p in files if b"\r\n" in p.read_bytes()]
+          if bad:
+              print("CRLF detected:", ", ".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print(f"LF ok ({len(files)} files)")
+          PY
+      - name: Run scripts/check.sh
+        run: bash scripts/check.sh
