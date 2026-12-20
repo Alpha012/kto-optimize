@@ -90,15 +90,15 @@ printf '%s\\n' "${{#SUDO[@]}}" "${{SUDO[*]}}" "$lookups"
                 self.assertEqual(result.stdout.splitlines(), expected)
 
     def test_build_markers_stay_in_sync(self):
-        self.assertIn('SCRIPT_BUILD="v369"', KTO)
-        self.assertIn('PUSH_BUILD="v369"', PUSH)
-        self.assertIn('COLLECTOR_BUILD = "v369"', COLLECTOR)
-        self.assertIn('MOBILE443_BUILD="v369"', MOBILE443)
-        self.assertIn('ADDITIONAL_IP_BUILD="v369"', ADDITIONAL_IPS)
-        self.assertIn('REMNA_EGRESS_BUILD="v369"', REMNA_EGRESS)
-        self.assertIn('HAPROXY_BANDWIDTH_BUILD="v369"', HAPROXY_BANDWIDTH)
-        self.assertIn('HAPROXY_GUARD_BUILD="v369"', HAPROXY_GUARD)
-        self.assertIn('DPI_PREFLIGHT_BUILD = "v369"', DPI_PREFLIGHT)
+        self.assertIn('SCRIPT_BUILD="v370"', KTO)
+        self.assertIn('PUSH_BUILD="v370"', PUSH)
+        self.assertIn('COLLECTOR_BUILD = "v370"', COLLECTOR)
+        self.assertIn('MOBILE443_BUILD="v370"', MOBILE443)
+        self.assertIn('ADDITIONAL_IP_BUILD="v370"', ADDITIONAL_IPS)
+        self.assertIn('REMNA_EGRESS_BUILD="v370"', REMNA_EGRESS)
+        self.assertIn('HAPROXY_BANDWIDTH_BUILD="v370"', HAPROXY_BANDWIDTH)
+        self.assertIn('HAPROXY_GUARD_BUILD="v370"', HAPROXY_GUARD)
+        self.assertIn('DPI_PREFLIGHT_BUILD = "v370"', DPI_PREFLIGHT)
 
     def test_runtime_temp_and_storage_preflight_protect_root_disk(self):
         runtime = function_body(KTO, "prepare_runtime_tmpdir")
@@ -447,9 +447,9 @@ jq -e '.[0].rate_source == "haproxy"
         self.assertIn("raw.githubusercontent.com/DigneZzZ", install_selfsteal)
         self.assertIn("mktemp /tmp/kto-selfsteal.", install_selfsteal)
         self.assertIn("curl -fsSL", install_selfsteal)
-        self.assertIn("# kto-selfsteal-timeouts-v1", harden)
-        self.assertIn('read_header 5s', harden)
-        self.assertIn('idle 15s', harden)
+        self.assertIn("# kto-selfsteal-timeouts-v2", harden)
+        self.assertIn('read_header 3s', harden)
+        self.assertIn('idle 5s', harden)
         self.assertIn('max_header_size 64KB', harden)
         self.assertNotIn('read_body', harden)
         self.assertNotIn('write 15s', harden)
@@ -500,9 +500,9 @@ docker() {
 }
 harden_selfsteal_caddy
 harden_selfsteal_caddy
-[[ "$(grep -Fc '# kto-selfsteal-timeouts-v1' "$KTO_SELFSTEAL_CADDYFILE")" == 1 ]]
-grep -q 'read_header 5s' "$KTO_SELFSTEAL_CADDYFILE"
-grep -q 'idle 15s' "$KTO_SELFSTEAL_CADDYFILE"
+[[ "$(grep -Fc '# kto-selfsteal-timeouts-v2' "$KTO_SELFSTEAL_CADDYFILE")" == 1 ]]
+grep -q 'read_header 3s' "$KTO_SELFSTEAL_CADDYFILE"
+grep -q 'idle 5s' "$KTO_SELFSTEAL_CADDYFILE"
 grep -q 'max_header_size 64KB' "$KTO_SELFSTEAL_CADDYFILE"
 [[ "$(grep -c '^exec|' "$events")" == 1 ]]
 [[ "$(grep -c '^restart|--time|3|caddy-selfsteal|' "$events")" == 1 ]]
@@ -4548,7 +4548,7 @@ grep -Fqx 'ufw allow 8443/tcp comment kto-haproxy' "$events"
             optimize.index('progress_step "Проверяю HAProxy firewall" opt_haproxy_firewall_final_check'),
             optimize.index('progress_step "Подключаю AntiScanner" opt_antiscanner'),
         )
-        self.assertIn('KTO_HAPROXY_FIREWALL_BUILD="v369"', KTO)
+        self.assertIn('KTO_HAPROXY_FIREWALL_BUILD="v370"', KTO)
         self.assertIn('After=network-online.target ufw.service haproxy.service antiscanner-update.service', KTO)
         self.assertIn('failed to restore HAProxy UFW rules', KTO)
 

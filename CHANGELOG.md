@@ -2,6 +2,22 @@
 
 Версия скрипта закреплена на `1.4.8.8`; изменения отслеживаются по номеру сборки (`SCRIPT_BUILD`).
 
+## `v370` (2026-12-20)
+- **Сетевой low-latency тюнинг и NIC по умолчанию (`opt_network_limits` + `opt_nic_tune`):**
+  - В базовый `sysctl` добавлены `kernel.sched_autogroup_enabled = 0`, `net.ipv4.tcp_autocorking = 0`, `net.ipv4.tcp_notsent_lowat = 32768`, `net.ipv4.udp_rmem_min = 65536`, `net.ipv4.udp_wmem_min = 65536`, а также RAM-масштабирование `netdev_budget` (`1200` / `16000` на `>=3 GB`) и `tcp_limit_output_bytes` (`1048576` на `>=3 GB`).
+  - Для `node` с профилями `Hysteria2` (`hysteria2` / `reality_hysteria2`) буферы по умолчанию `rmem_default` / `wmem_default` автоматически поднимаются до `4 MB` (`>=4 GB RAM`) или `8 MB` (`>=8 GB RAM`).
+  - В `configure_conntrack_capacity` добавлен `net.netfilter.nf_conntrack_tcp_be_liberal = 1` (убирает ложные сбросы TCP при асимметричных/мобильных путях).
+  - В `opt_nic_tune` увеличены лимиты `fq` (`131072/4096/32768/2047` на `>=3 GB`, `flow_limit 8192` под Hysteria2, per-queue `mq` `65536/4096/16384/1023`), добавлены авто-NAPI batching для `r8169` с малым RX ring (`<=512`: `napi_defer_hard_irqs=1`, `gro_flush_timeout=10000`), отключение глубоких C-states (`latency>=100us`) на физических серверах (`systemd-detect-virt == none`, `>=4` CPU) и loopback `CT --notrack` (`table inet kto_lo_notrack` в `/etc/nftables.d/kto-lo-notrack.nft`).
+- **Приоритет критичных сервисов (`opt_service_priority`, CLI `service-priority`):**
+  - На `node` устанавливаются `kto-remna-priority.sh`, `.service` и `.timer` (раз в 5 минут), удерживающие `rw-core` на `nice -5` после любых hot-reload панели (с пропуском временных `/tmp/*`-процессов).
+  - На `whitelist` добавлен `Nice=-5` в systemd drop-in HAProxy (`99-kto-capacity.conf`) и live `renice -5` в `opt_service_priority`.
+- **Безопасность, Caddy и хранилище:**
+  - В `opt_firewall` и `system_check_firewall` порт `NODE_PORT` (`1488/tcp`) по умолчанию закрывается на `PANEL_IP` (`comment 'kto-panel'`) с автоудалением старого world-open правила `1488/tcp` (отключается через `KTO_NODE_PORT_OPEN_ANY=1`).
+  - `harden_selfsteal_caddy` обновлён до `v2` (`read_header 3s`, `idle 5s`, `max_header_size 64KB`) с автоматической миграцией существующих `v1`-конфигов без дублирования `timeouts {`.
+  - В `opt_storage_guard` добавлены `opt_noatime_root` (live `remount,noatime /` + идемпотентное обновление `/etc/fstab` с бэкапом) и `opt_disable_bloat` (безопасное отключение/маскировка `ModemManager`, `udisks2`, `packagekit`, `fwupd`, `apport`, а также `multipathd`/`mdmonitor*` только при отсутствии активных multipath/mdraid, плюс `systemctl reset-failed`).
+  - В `antiscanner-update.service` добавлены `Restart=on-failure`, `RestartSec=30s`, `StartLimitIntervalSec=300`, `StartLimitBurst=3`.
+  - Синхронизирован `scripts/kto-stats-push.sh` (`optimize_apply_system`) с low-latency `sysctl`-настройками `v370` и добавлено 10 регрессионных тестов (`tests/test_v370_optimize.py`, всего 528 тестов).
+
 ## `v369` (2026-12-17)
 - **Оптимизация флота в `kto.sh`:**
   - Расширенный `sysctl`-профиль (`fs.nr_open`, `fs.inotify.*`, `netdev_budget`, `netdev_budget_usecs`, `dev_weight`, `tcp_notsent_lowat`, `tcp_orphan_retries`, `tcp_retries2`, `tcp_syn*_retries`, `tcp_rfc1337`, RAM-масштабируемые `tcp_max_orphans` и `rps_sock_flow_entries`, `modprobe sch_fq`) + UDP conntrack таймауты (`30` / `120`).

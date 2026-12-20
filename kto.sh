@@ -7,7 +7,7 @@ IFS=$'\n\t'
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 KTO_RAW_BASE="${KTO_RAW_BASE:-https://raw.githubusercontent.com/Alpha012/kto-optimize/main}"
 SCRIPT_VERSION="1.4.8.8"
-SCRIPT_BUILD="v369"
+SCRIPT_BUILD="v370"
 NODE_PORT="${KTO_NODE_PORT:-1488}"
 PANEL_IP="${KTO_PANEL_IP:-64.188.91.72}"
 WARP_INSTALL_URL="${KTO_WARP_INSTALL_URL:-https://raw.githubusercontent.com/tagashi666/vps-warp/main/warp_install.sh}"
@@ -92,6 +92,11 @@ KTO_USER_LIMITS_CONF="/etc/systemd/user.conf.d/99-kto-limits.conf"
 KTO_NIC_TUNE_SCRIPT="${KTO_NIC_TUNE_SCRIPT:-/usr/local/sbin/kto-nic-tune.sh}"
 KTO_NIC_TUNE_UNIT="${KTO_NIC_TUNE_UNIT:-/etc/systemd/system/kto-nic-tune.service}"
 KTO_NIC_TUNE_SERVICE="${KTO_NIC_TUNE_SERVICE:-kto-nic-tune.service}"
+KTO_LO_NOTRACK_NFT_FILE="${KTO_LO_NOTRACK_NFT_FILE:-/etc/nftables.d/kto-lo-notrack.nft}"
+KTO_REMNA_PRIORITY_SCRIPT="${KTO_REMNA_PRIORITY_SCRIPT:-/usr/local/sbin/kto-remna-priority.sh}"
+KTO_REMNA_PRIORITY_UNIT="${KTO_REMNA_PRIORITY_UNIT:-/etc/systemd/system/kto-remna-priority.service}"
+KTO_REMNA_PRIORITY_TIMER_UNIT="${KTO_REMNA_PRIORITY_TIMER_UNIT:-/etc/systemd/system/kto-remna-priority.timer}"
+KTO_REMNA_PRIORITY_TIMER="${KTO_REMNA_PRIORITY_TIMER:-kto-remna-priority.timer}"
 HAPROXY_RESERVED_PORTS_SYSCTL_CONF="/etc/sysctl.d/99-z-kto-haproxy-ports.conf"
 HAPROXY_CONFIG_FILE="${KTO_HAPROXY_CONFIG:-/etc/haproxy/haproxy.cfg}"
 HAPROXY_BACKUP_DIR="${KTO_HAPROXY_BACKUP_DIR:-/var/backups/kto-haproxy}"
@@ -4719,11 +4724,15 @@ EOF
 Description=Update AntiScanner Blocklist on Boot
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
 
 [Service]
 Type=oneshot
 ExecStart=${ANTISCANNER_SCRIPT}
 RemainAfterExit=yes
+Restart=on-failure
+RestartSec=30s
 Nice=10
 
 [Install]
@@ -5101,6 +5110,95 @@ cleanup_superseded_kto_files() {
     fi
 }
 
+opt_noatime_root() {
+    local fstab="${KTO_FSTAB_FILE:-/etc/fstab}" mounts="${KTO_PROC_MOUNTS:-/proc/mounts}"
+    local root_fstype root_opts
+    [[ "${KTO_NOATIME_ROOT:-1}" == "1" ]] || return 0
+    [[ -r "$mounts" ]] || return 0
+
+    IFS=$'\t' read -r root_fstype root_opts < <(awk '$2 == "/" { printf "%s\t%s\n", $3, $4; exit }' "$mounts" 2>/dev/null || true)
+    case "${root_fstype:-}" in
+        ext4|xfs|btrfs) ;;
+        *) return 0 ;;
+    esac
+
+    if [[ ",${root_opts}," != *",noatime,"* ]]; then
+        cmd "${SUDO[@]}" mount -o remount,noatime / || true
+    fi
+
+    if [[ -r "$fstab" ]] && command_exists python3; then
+        local tmp_fstab rc=0
+        tmp_fstab="$(mktemp)"
+        if python3 - "$fstab" "$tmp_fstab" <<'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+changed = False
+out = []
+with open(src, "r", encoding="utf-8") as f:
+    for line in f:
+        s = line.strip()
+        if not s or s.startswith("#"):
+            out.append(line)
+            continue
+        parts = line.split()
+        if len(parts) >= 4 and parts[1] == "/" and parts[2] in ("ext4", "xfs", "btrfs"):
+            opts = [o for o in parts[3].split(",") if o]
+            if "noatime" not in opts:
+                opts = [o for o in opts if o not in ("relatime", "atime", "strictatime")]
+                opts.append("noatime")
+                parts[3] = ",".join(opts)
+                out.append("\t".join(parts) + "\n")
+                changed = True
+                continue
+        out.append(line)
+if changed:
+    with open(dst, "w", encoding="utf-8", newline="\n") as f:
+        f.writelines(out)
+    sys.exit(0)
+sys.exit(3)
+PY
+        then
+            "${SUDO[@]}" cp -a "$fstab" "${fstab}.kto.bak" >> "$LOG_FILE" 2>&1 || true
+            "${SUDO[@]}" install -m 0644 "$tmp_fstab" "$fstab" >> "$LOG_FILE" 2>&1 || true
+            ok "Файловая система /: включён noatime"
+        else
+            rc=$?
+            (( rc == 3 )) || true
+        fi
+        rm -f "$tmp_fstab"
+    fi
+}
+
+opt_disable_bloat() {
+    local unit load_state has_mdraid=0 has_multipath=0 mdstat="${KTO_PROC_MDSTAT:-/proc/mdstat}"
+    local -a units=(ModemManager.service udisks2.service packagekit.service fwupd.service apport.service)
+    [[ "${KTO_DISABLE_BLOAT:-1}" == "1" ]] || return 0
+    command_exists systemctl || return 0
+
+    if [[ -r "$mdstat" ]] && grep -Eq '^md[0-9]+[[:space:]]*:' "$mdstat" 2>/dev/null; then
+        has_mdraid=1
+    fi
+    if (( has_mdraid == 0 )); then
+        units+=(mdmonitor.service mdmonitor-oneshot.timer mdmonitor-oneshot.service)
+    fi
+
+    if command_exists multipath && [[ -n "$("${SUDO[@]}" multipath -ll 2>/dev/null || true)" ]]; then
+        has_multipath=1
+    fi
+    if (( has_multipath == 0 )); then
+        units+=(multipathd.service multipathd.socket)
+    fi
+
+    for unit in "${units[@]}"; do
+        load_state="$(run_systemctl_bounded 3 show "$unit" -p LoadState --value 2>/dev/null || true)"
+        [[ -n "$load_state" && "$load_state" != "not-found" && "$load_state" != "masked" ]] || continue
+        run_systemctl_bounded 5 stop "$unit" >> "$LOG_FILE" 2>&1 || true
+        run_systemctl_bounded 5 disable "$unit" >> "$LOG_FILE" 2>&1 || true
+        run_systemctl_bounded 5 mask "$unit" >> "$LOG_FILE" 2>&1 || true
+    done
+    run_systemctl_bounded 5 reset-failed >> "$LOG_FILE" 2>&1 || true
+}
+
 opt_storage_guard() {
     cmd "${SUDO[@]}" apt-get clean || true
     cmd "${SUDO[@]}" apt-get autoclean || true
@@ -5167,6 +5265,8 @@ EOF
 
     configure_docker_log_rotation
     ensure_existing_remnanode_log_rotation
+    opt_noatime_root || true
+    opt_disable_bloat || true
     if "${SUDO[@]}" test -s "${KTO_SELFSTEAL_CADDYFILE:-/opt/caddy/Caddyfile}" 2>/dev/null; then
         harden_selfsteal_caddy || true
     fi
@@ -5842,6 +5942,7 @@ net.netfilter.nf_conntrack_tcp_timeout_last_ack = 30
 net.netfilter.nf_conntrack_udp_timeout = 30
 net.netfilter.nf_conntrack_udp_timeout_stream = 120
 net.netfilter.nf_conntrack_generic_timeout = 120
+net.netfilter.nf_conntrack_tcp_be_liberal = 1
 EOF
     write_root_file "$KTO_CONNTRACK_MODPROBE_CONF" <<EOF || return 1
 # Managed by kto. Applied when nf_conntrack is loaded at boot.
@@ -5924,25 +6025,50 @@ apply_cpu_performance_governor() {
 }
 
 opt_nic_tune() {
-    local mem_mb fq_limit fq_flow_limit fq_buckets rfs_entries script_updated=0 unit_updated=0
+    local mem_mb fq_limit fq_flow_limit fq_buckets fq_orphan_mask rfs_entries script_updated=0 unit_updated=0 lo_updated=0
     mem_mb="$(memory_total_mb)"
     [[ "$mem_mb" =~ ^[0-9]+$ ]] || mem_mb=0
     if (( mem_mb > 0 && mem_mb < 3072 )); then
         fq_limit=32768
-        fq_flow_limit=512
-        fq_buckets=4096
-        rfs_entries=32768
-    else
-        fq_limit=65536
         fq_flow_limit=1024
         fq_buckets=8192
+        fq_orphan_mask=1023
+        rfs_entries=32768
+    else
+        fq_limit=131072
+        fq_flow_limit=4096
+        fq_buckets=32768
+        fq_orphan_mask=2047
         rfs_entries=65536
     fi
     if [[ "$MACHINE_MODE" == "node" ]] && node_profile_includes_hysteria2; then
-        fq_flow_limit=2048
+        if (( mem_mb >= 3072 )); then
+            fq_flow_limit=8192
+        else
+            fq_flow_limit=2048
+        fi
     fi
 
     cmd "${SUDO[@]}" mkdir -p "$(dirname "$KTO_NIC_TUNE_SCRIPT")" "$(dirname "$KTO_NIC_TUNE_UNIT")" || true
+    if [[ "${KTO_LO_NOTRACK:-1}" == "1" ]] && "${SUDO[@]}" mkdir -p "$(dirname "$KTO_LO_NOTRACK_NFT_FILE")" 2>/dev/null; then
+        if write_root_file_if_changed "$KTO_LO_NOTRACK_NFT_FILE" <<'EOF'
+flush table inet kto_lo_notrack
+table inet kto_lo_notrack {
+    chain prerouting {
+        type filter hook prerouting priority raw; policy accept;
+        iifname "lo" notrack
+    }
+    chain output {
+        type filter hook output priority raw; policy accept;
+        oifname "lo" notrack
+    }
+}
+EOF
+        then
+            lo_updated="$ROOT_FILE_UPDATED"
+        fi
+    fi
+
     write_root_file_mode_if_changed 0755 "$KTO_NIC_TUNE_SCRIPT" <<EOF
 #!/usr/bin/env bash
 set -Eeuo pipefail
@@ -5953,7 +6079,9 @@ PROC_DIR="\${KTO_PROC_DIR:-/proc}"
 FQ_LIMIT="\${KTO_FQ_LIMIT:-${fq_limit}}"
 FQ_FLOW_LIMIT="\${KTO_FQ_FLOW_LIMIT:-${fq_flow_limit}}"
 FQ_BUCKETS="\${KTO_FQ_BUCKETS:-${fq_buckets}}"
+FQ_ORPHAN_MASK="\${KTO_FQ_ORPHAN_MASK:-${fq_orphan_mask}}"
 RFS_ENTRIES="\${KTO_RFS_ENTRIES:-${rfs_entries}}"
+LO_NOTRACK_NFT="\${KTO_LO_NOTRACK_NFT_FILE:-${KTO_LO_NOTRACK_NFT_FILE}}"
 
 IF="\${KTO_NIC_IFACE:-}"
 if [[ -z "\$IF" ]] && command -v ip >/dev/null 2>&1; then
@@ -5969,6 +6097,7 @@ if command -v ip >/dev/null 2>&1; then
     ip link set dev "\$IF" txqueuelen 4096 >/dev/null 2>&1 || true
 fi
 
+CUR_RX=""
 if command -v ethtool >/dev/null 2>&1; then
     RING_INFO="\$(ethtool -g "\$IF" 2>/dev/null || true)"
     if [[ -n "\$RING_INFO" ]]; then
@@ -5991,10 +6120,34 @@ if command -v ethtool >/dev/null 2>&1; then
             ethtool -G "\$IF" "\${RING_ARGS[@]}" >/dev/null 2>&1 || true
         fi
     fi
+
+    # Small-ring Realtek r8169 NICs (256-slot RX ring) benefit strongly from lightweight NAPI batching
+    NIC_DRV="\${KTO_NIC_DRIVER:-\$(ethtool -i "\$IF" 2>/dev/null | awk '/^driver:/{print \$2; exit}' || true)}"
+    if [[ "\$NIC_DRV" == "r8169" ]] && { [[ -z "\$CUR_RX" ]] || [[ "\$CUR_RX" =~ ^[0-9]+\$ && "\$CUR_RX" -le 512 ]]; }; then
+        [[ -w "\${SYS_NET}/\${IF}/napi_defer_hard_irqs" ]] && printf '1\n' > "\${SYS_NET}/\${IF}/napi_defer_hard_irqs" 2>/dev/null || true
+        [[ -w "\${SYS_NET}/\${IF}/gro_flush_timeout" ]] && printf '10000\n' > "\${SYS_NET}/\${IF}/gro_flush_timeout" 2>/dev/null || true
+    fi
 fi
 
 CORES="\${KTO_CPU_COUNT:-\$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)}"
 [[ "\$CORES" =~ ^[0-9]+\$ && "\$CORES" -gt 0 ]] || CORES=1
+
+# Disable high-latency deep C-states (>=100us wakeup) on physical bare-metal servers
+if [[ "\${KTO_DISABLE_DEEP_CSTATES:-1}" == "1" && "\$CORES" -ge 4 ]]; then
+    VIRT_TYPE="\${KTO_VIRT_TYPE:-}"
+    if [[ -z "\$VIRT_TYPE" ]] && command -v systemd-detect-virt >/dev/null 2>&1; then
+        VIRT_TYPE="\$(systemd-detect-virt 2>/dev/null || true)"
+    fi
+    if [[ "\$VIRT_TYPE" == "none" ]]; then
+        for state_dir in "\${KTO_SYS_CPU:-/sys/devices/system/cpu}"/cpu*/cpuidle/state*; do
+            [[ -r "\${state_dir}/latency" && -w "\${state_dir}/disable" ]] || continue
+            lat="\$(cat "\${state_dir}/latency" 2>/dev/null || echo 0)"
+            if [[ "\$lat" =~ ^[0-9]+\$ && "\$lat" -ge 100 ]]; then
+                printf '1\n' > "\${state_dir}/disable" 2>/dev/null || true
+            fi
+        done
+    fi
+fi
 
 RXQ=0
 for qdir in "\${SYS_NET}/\${IF}/queues"/rx-*; do
@@ -6095,22 +6248,28 @@ if command -v tc >/dev/null 2>&1; then
                 tc qdisc show dev "\$IF" 2>/dev/null | grep -Eq '^qdisc mq 1:.*root'; then
                 for (( q = 1; q <= RXQ; q++ )); do
                     printf -v qhex '%x' "\$q"
-                    tc qdisc replace dev "\$IF" parent "1:\${qhex}" fq limit 32768 flow_limit 512 buckets 4096 >/dev/null 2>&1 || true
+                    tc qdisc replace dev "\$IF" parent "1:\${qhex}" fq limit 65536 flow_limit 4096 buckets 16384 orphan_mask 1023 >/dev/null 2>&1 || true
                 done
             else
-                tc qdisc replace dev "\$IF" root fq limit "\$FQ_LIMIT" flow_limit "\$FQ_FLOW_LIMIT" buckets "\$FQ_BUCKETS" >/dev/null 2>&1 || true
+                tc qdisc replace dev "\$IF" root fq limit "\$FQ_LIMIT" flow_limit "\$FQ_FLOW_LIMIT" buckets "\$FQ_BUCKETS" orphan_mask "\$FQ_ORPHAN_MASK" >/dev/null 2>&1 || true
             fi
         else
-            tc qdisc replace dev "\$IF" root fq limit "\$FQ_LIMIT" flow_limit "\$FQ_FLOW_LIMIT" buckets "\$FQ_BUCKETS" >/dev/null 2>&1 || true
+            tc qdisc replace dev "\$IF" root fq limit "\$FQ_LIMIT" flow_limit "\$FQ_FLOW_LIMIT" buckets "\$FQ_BUCKETS" orphan_mask "\$FQ_ORPHAN_MASK" >/dev/null 2>&1 || true
         fi
     fi
+fi
+
+# Bypass netfilter conntrack on loopback (Xray <-> SelfSteal Caddy / local IPC)
+if [[ "\${KTO_LO_NOTRACK:-1}" == "1" && -s "\$LO_NOTRACK_NFT" ]] && command -v nft >/dev/null 2>&1; then
+    nft add table inet kto_lo_notrack >/dev/null 2>&1 || true
+    nft -f "\$LO_NOTRACK_NFT" >/dev/null 2>&1 || true
 fi
 EOF
     script_updated="$ROOT_FILE_UPDATED"
 
     write_root_file_if_changed "$KTO_NIC_TUNE_UNIT" <<EOF
 [Unit]
-Description=KTO NIC RPS/RFS, FQ qdisc & Ring Buffer Tuning
+Description=KTO NIC RPS/RFS, FQ qdisc, Loopback NOTRACK & Ring Buffer Tuning
 After=network-online.target
 Wants=network-online.target
 
@@ -6133,11 +6292,80 @@ EOF
     if [[ "${KTO_NIC_TUNE_SKIP_APPLY:-0}" != "1" ]] && "${SUDO[@]}" test -x "$KTO_NIC_TUNE_SCRIPT" 2>/dev/null; then
         cmd "${SUDO[@]}" "$KTO_NIC_TUNE_SCRIPT" || true
     fi
-    (( script_updated == 1 || unit_updated == 1 )) && ok "NIC tune: RPS/RFS + fq + rings настроены" || true
+    (( script_updated == 1 || unit_updated == 1 || lo_updated == 1 )) && ok "NIC tune: RPS/RFS + fq + rings + lo-notrack настроены" || true
+}
+
+opt_service_priority() {
+    local script_updated=0 unit_updated=0 timer_updated=0 hp_pid
+    [[ "${KTO_SERVICE_PRIORITY:-1}" == "1" ]] || return 0
+    if [[ "$MACHINE_MODE" == "node" ]]; then
+        cmd "${SUDO[@]}" mkdir -p "$(dirname "$KTO_REMNA_PRIORITY_SCRIPT")" "$(dirname "$KTO_REMNA_PRIORITY_UNIT")" || true
+        write_root_file_mode_if_changed 0755 "$KTO_REMNA_PRIORITY_SCRIPT" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+command -v pgrep >/dev/null 2>&1 || exit 0
+command -v renice >/dev/null 2>&1 || exit 0
+PROC_DIR="${KTO_PROC_DIR:-/proc}"
+while IFS= read -r pid; do
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    if [[ -r "${PROC_DIR}/${pid}/cmdline" ]] && tr '\0' ' ' < "${PROC_DIR}/${pid}/cmdline" 2>/dev/null | grep -Fq '/tmp/'; then
+        continue
+    fi
+    renice -n -5 -p "$pid" >/dev/null 2>&1 || true
+done < <(pgrep -x rw-core 2>/dev/null || true)
+EOF
+        script_updated="$ROOT_FILE_UPDATED"
+
+        write_root_file_if_changed "$KTO_REMNA_PRIORITY_UNIT" <<EOF
+[Unit]
+Description=Keep Remnawave rw-core CPU priority at nice -5
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${KTO_REMNA_PRIORITY_SCRIPT}
+EOF
+        unit_updated="$ROOT_FILE_UPDATED"
+
+        write_root_file_if_changed "$KTO_REMNA_PRIORITY_TIMER_UNIT" <<EOF
+[Unit]
+Description=Periodically ensure Remnawave rw-core runs at nice -5
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
+EOF
+        timer_updated="$ROOT_FILE_UPDATED"
+
+        if (( unit_updated == 1 || timer_updated == 1 )) && command_exists systemctl; then
+            cmd "${SUDO[@]}" systemctl daemon-reload || true
+        fi
+        if command_exists systemctl; then
+            cmd "${SUDO[@]}" systemctl enable --now "$KTO_REMNA_PRIORITY_TIMER" || true
+        fi
+        if [[ "${KTO_SERVICE_PRIORITY_SKIP_APPLY:-0}" != "1" ]] && "${SUDO[@]}" test -x "$KTO_REMNA_PRIORITY_SCRIPT" 2>/dev/null; then
+            cmd "${SUDO[@]}" "$KTO_REMNA_PRIORITY_SCRIPT" || true
+        fi
+        (( script_updated == 1 || unit_updated == 1 || timer_updated == 1 )) && ok "Приоритет rw-core (nice -5) и таймер настроены" || true
+    elif [[ "$MACHINE_MODE" == "whitelist" ]]; then
+        if [[ "${KTO_SERVICE_PRIORITY_SKIP_APPLY:-0}" != "1" ]] && command_exists pgrep && command_exists renice; then
+            while IFS= read -r hp_pid; do
+                [[ "$hp_pid" =~ ^[0-9]+$ ]] || continue
+                cmd "${SUDO[@]}" renice -n -5 -p "$hp_pid" || true
+            done < <(pgrep -x haproxy 2>/dev/null || true)
+        fi
+    fi
 }
 
 opt_network_limits() {
     local sock_def sock_max tcp_rdef tcp_wdef tcp_max optmem_max mem_mb tcp_max_orphans rfs_entries
+    local netdev_budget netdev_budget_usecs tcp_limit_output_bytes
     opt_dns_guard
     opt_ipv6_mode_guard
     cleanup_superseded_kto_files
@@ -6152,8 +6380,21 @@ opt_network_limits() {
     fi
     if (( mem_mb > 0 && mem_mb < 3072 )); then
         rfs_entries=32768
+        netdev_budget=600
+        netdev_budget_usecs=8000
+        tcp_limit_output_bytes=262144
     else
         rfs_entries=65536
+        netdev_budget=1200
+        netdev_budget_usecs=16000
+        tcp_limit_output_bytes=1048576
+    fi
+    if [[ "$MACHINE_MODE" == "node" ]] && node_profile_includes_hysteria2; then
+        if (( mem_mb >= 8192 )); then
+            sock_def=8388608
+        elif (( mem_mb >= 4096 )); then
+            sock_def=4194304
+        fi
     fi
 
     cmd "${SUDO[@]}" modprobe sch_fq || true
@@ -6163,12 +6404,13 @@ fs.file-max = 2097152
 fs.nr_open = 2097152
 fs.inotify.max_user_instances = 8192
 fs.inotify.max_user_watches = 524288
+kernel.sched_autogroup_enabled = 0
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.core.somaxconn = 65535
 net.core.netdev_max_backlog = 65536
-net.core.netdev_budget = 600
-net.core.netdev_budget_usecs = 8000
+net.core.netdev_budget = ${netdev_budget}
+net.core.netdev_budget_usecs = ${netdev_budget_usecs}
 net.core.dev_weight = 128
 net.core.rps_sock_flow_entries = ${rfs_entries}
 net.ipv4.tcp_max_syn_backlog = 262144
@@ -6181,7 +6423,9 @@ net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_no_metrics_save = 1
-net.ipv4.tcp_notsent_lowat = 131072
+net.ipv4.tcp_autocorking = 0
+net.ipv4.tcp_notsent_lowat = 32768
+net.ipv4.tcp_limit_output_bytes = ${tcp_limit_output_bytes}
 net.ipv4.tcp_orphan_retries = 1
 net.ipv4.tcp_retries2 = 8
 net.ipv4.tcp_syn_retries = 3
@@ -6191,8 +6435,8 @@ net.ipv4.ip_local_port_range = 10000 65535
 net.ipv4.tcp_keepalive_time = 600
 net.ipv4.tcp_keepalive_intvl = 30
 net.ipv4.tcp_keepalive_probes = 5
-net.ipv4.udp_rmem_min = 8192
-net.ipv4.udp_wmem_min = 8192
+net.ipv4.udp_rmem_min = 65536
+net.ipv4.udp_wmem_min = 65536
 net.core.rmem_default = ${sock_def}
 net.core.rmem_max = ${sock_max}
 net.core.wmem_default = ${sock_def}
@@ -6231,7 +6475,24 @@ EOF
         cmd "${SUDO[@]}" systemctl restart cpufrequtils || true
         apply_cpu_performance_governor
         opt_nic_tune || true
+        opt_service_priority || true
     fi
+}
+
+ufw_status_rule_from_allowed() {
+    local rule="$1" ip="$2"
+    awk -v rule="$rule" -v ip="$ip" '
+        $0 !~ /\(v6\)/ && $1 == rule {
+            for (i = 2; i <= NF; i++) {
+                if ($i != "ALLOW") continue
+                if ($(i + 1) == "OUT" || $(i + 1) == "FWD") continue
+                source_field = i + 1
+                if ($source_field == "IN") source_field++
+                if ($source_field == ip) found = 1
+            }
+        }
+        END { exit found ? 0 : 1 }
+    '
 }
 
 ufw_status_rule_denied_out() {
@@ -6591,7 +6852,15 @@ opt_firewall() {
             if ! ufw_status_rule_open_to_any "443/udp" < "$ufw_status_file"; then
                 cmd "${SUDO[@]}" ufw allow 443/udp
             fi
-            if ! ufw_status_rule_open_to_any "${NODE_PORT}/tcp" < "$ufw_status_file"; then
+            if [[ "${KTO_NODE_PORT_OPEN_ANY:-0}" != "1" && -n "${PANEL_IP:-}" ]]; then
+                if ! ufw_status_rule_from_allowed "${NODE_PORT}/tcp" "$PANEL_IP" < "$ufw_status_file"; then
+                    cmd "${SUDO[@]}" ufw allow proto tcp from "$PANEL_IP" to any port "$NODE_PORT" comment 'kto-panel'
+                    printf '%s/tcp ALLOW IN %s # kto-panel\n' "$NODE_PORT" "$PANEL_IP" >> "$ufw_status_file"
+                fi
+                if ufw_status_rule_open_to_any "${NODE_PORT}/tcp" < "$ufw_status_file"; then
+                    cmd "${SUDO[@]}" ufw --force delete allow "${NODE_PORT}/tcp" || true
+                fi
+            elif ! ufw_status_rule_open_to_any "${NODE_PORT}/tcp" < "$ufw_status_file"; then
                 cmd "${SUDO[@]}" ufw allow "${NODE_PORT}/tcp"
             fi
         else
@@ -7170,7 +7439,7 @@ ensure_haproxy_firewall_guard() {
     [[ -n "$listener_ports" ]] || return 0
 
     if "${SUDO[@]}" test -x "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null &&
-        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v369"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
+        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v370"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
         manager_current=1
     fi
     if "${SUDO[@]}" test -s "$HAPROXY_FIREWALL_UNIT" 2>/dev/null &&
@@ -7183,7 +7452,7 @@ ensure_haproxy_firewall_guard() {
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-KTO_HAPROXY_FIREWALL_BUILD="v369"
+KTO_HAPROXY_FIREWALL_BUILD="v370"
 CONFIG="${KTO_HAPROXY_CONFIG:-/etc/haproxy/haproxy.cfg}"
 
 command -v ufw >/dev/null 2>&1 || exit 0
@@ -7957,7 +8226,12 @@ system_check_firewall() {
     done < "$ports_file"
     if [[ "$MACHINE_MODE" == "node" ]]; then
         ufw_status_rule_open_to_any "443/udp" < "$ufw_status_file" || missing+=("443/udp")
-        ufw_status_rule_open_to_any "${NODE_PORT}/tcp" < "$ufw_status_file" || missing+=("${NODE_PORT}/tcp")
+        if [[ "${KTO_NODE_PORT_OPEN_ANY:-0}" != "1" && -n "${PANEL_IP:-}" ]]; then
+            ufw_status_rule_from_allowed "${NODE_PORT}/tcp" "$PANEL_IP" < "$ufw_status_file" || missing+=("${NODE_PORT}/tcp from ${PANEL_IP}")
+            ufw_status_rule_open_to_any "${NODE_PORT}/tcp" < "$ufw_status_file" && extra+=("${NODE_PORT}/tcp anywhere")
+        else
+            ufw_status_rule_open_to_any "${NODE_PORT}/tcp" < "$ufw_status_file" || missing+=("${NODE_PORT}/tcp")
+        fi
     else
         ufw_rule_allowed "443/udp" && extra+=("443/udp")
         if (( haproxy_routes_unparsed == 0 )) && ! grep -Fqx "$NODE_PORT" "$ports_file"; then
@@ -8421,6 +8695,7 @@ EOF
         tail -n 25 "$LOG_FILE" >&2 || true
         exit 1
     fi
+    opt_service_priority || true
 
     echo
     ok "Нода запущена"
@@ -8482,22 +8757,28 @@ do_install_selfsteal() {
 harden_selfsteal_caddy() {
     local caddyfile="${KTO_SELFSTEAL_CADDYFILE:-/opt/caddy/Caddyfile}"
     local container="${KTO_SELFSTEAL_CADDY_CONTAINER:-caddy-selfsteal}"
-    local marker="# kto-selfsteal-timeouts-v1"
-    local has_timeouts=0 has_gzip=0
+    local marker="# kto-selfsteal-timeouts-v2"
+    local legacy_marker="# kto-selfsteal-timeouts-v1"
+    local has_v2=0 has_v1=0 has_timeouts=0 has_gzip=0
     local tmp backup
 
     if ! "${SUDO[@]}" test -s "$caddyfile" 2>/dev/null; then
         warn "SelfSteal Caddyfile не найден, HTTP-таймауты не применены"
         return 0
     fi
-    if "${SUDO[@]}" grep -Fq "$marker" "$caddyfile" 2>/dev/null ||
-        "${SUDO[@]}" grep -Eq '^[[:space:]]*timeouts[[:space:]]*\{' "$caddyfile" 2>/dev/null; then
+    if "${SUDO[@]}" grep -Fq "$marker" "$caddyfile" 2>/dev/null; then
+        has_v2=1
+        has_timeouts=1
+    elif "${SUDO[@]}" grep -Fq "$legacy_marker" "$caddyfile" 2>/dev/null; then
+        has_v1=1
+        has_timeouts=1
+    elif "${SUDO[@]}" grep -Eq '^[[:space:]]*timeouts[[:space:]]*\{' "$caddyfile" 2>/dev/null; then
         has_timeouts=1
     fi
     if "${SUDO[@]}" grep -Eq '^[[:space:]]*encode[[:space:]]+gzip([[:space:]]|$)' "$caddyfile" 2>/dev/null; then
         has_gzip=1
     fi
-    if (( has_timeouts == 1 && has_gzip == 0 )); then
+    if (( has_timeouts == 1 && has_v1 == 0 && has_gzip == 0 )); then
         ok "SelfSteal Caddy: защитные таймауты уже применены"
         return 0
     fi
@@ -8511,8 +8792,8 @@ harden_selfsteal_caddy() {
                 print
                 print "\t\t" marker
                 print "\t\ttimeouts {"
-                print "\t\t\tread_header 5s"
-                print "\t\t\tidle 15s"
+                print "\t\t\tread_header 3s"
+                print "\t\t\tidle 5s"
                 print "\t\t}"
                 print "\t\tmax_header_size 64KB"
                 inserted = 1
@@ -8527,6 +8808,12 @@ harden_selfsteal_caddy() {
         fi
     else
         "${SUDO[@]}" cat "$caddyfile" > "$tmp"
+        if (( has_v1 == 1 )); then
+            sed -i -E \
+                -e "s/${legacy_marker}/${marker}/" \
+                -e 's/^([[:space:]]*)read_header[[:space:]]+5s$/\1read_header 3s/' \
+                -e 's/^([[:space:]]*)idle[[:space:]]+15s$/\1idle 5s/' "$tmp"
+        fi
     fi
     if (( has_gzip == 1 )); then
         sed -i -E 's/^([[:space:]]*)(encode[[:space:]]+gzip([[:space:]].*)?)$/\1# \2 (disabled by kto-opt)/' "$tmp"
@@ -8552,7 +8839,7 @@ harden_selfsteal_caddy() {
         return 1
     fi
 
-    ok "SelfSteal Caddy: read_header=5s, idle=15s, max_header=64KB"
+    ok "SelfSteal Caddy: read_header=3s, idle=5s, max_header=64KB"
 }
 
 harden_selfsteal_caddy_now() {
@@ -12733,6 +13020,7 @@ Wants=network-online.target
 After=network-online.target
 
 [Service]
+Nice=-5
 LimitNOFILE=${haproxy_nofile}
 Restart=on-failure
 RestartSec=3s
@@ -18392,6 +18680,7 @@ main() {
         network-test|net-test|netcheck|network-check|diag-network|diagnose-network) shift; network_test "$@" || true ;;
         conntrack-fix|fix-conntrack|conntrack-optimize) fix_conntrack_capacity_cli ;;
         nic-tune|opt-nic) header; need_root; opt_nic_tune ;;
+        service-priority|remna-priority|opt-priority) header; need_root; opt_service_priority ;;
         haproxy-fastpath|haproxy-notrack)
             header; require_whitelist_mode; need_root
             case "${2:-apply}" in

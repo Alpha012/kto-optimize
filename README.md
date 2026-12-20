@@ -14,16 +14,16 @@
     <img src="https://github.com/Alpha012/kto-optimize/actions/workflows/torrent-guard.yml/badge.svg" alt="Torrent Guard">
   </a>
   <img src="https://img.shields.io/badge/version-1.4.8.8-7c3aed?style=flat" alt="Version 1.4.8.8">
-  <img src="https://img.shields.io/badge/build-v369-10b981?style=flat" alt="Build v369">
+  <img src="https://img.shields.io/badge/build-v370-10b981?style=flat" alt="Build v370">
   <img src="https://img.shields.io/badge/OS-Ubuntu%20%7C%20Debian-E95420?style=flat&logo=ubuntu&logoColor=white" alt="Ubuntu / Debian">
   <img src="https://img.shields.io/badge/runtime-Bash%204%2B%20%7C%20Python%203-3776AB?style=flat&logo=gnubash&logoColor=white" alt="Bash + Python 3">
-  <img src="https://img.shields.io/badge/tests-518%20passing-22c55e?style=flat" alt="518 unit tests">
+  <img src="https://img.shields.io/badge/tests-528%20passing-22c55e?style=flat" alt="528 unit tests">
 </p>
 
 <p>
   <a href="#-быстрый-старт">Быстрый старт</a> •
   <a href="#-режимы-работы">Режимы работы</a> •
-  <a href="#-полная-оптимизация-v369">Оптимизация</a> •
+  <a href="#-полная-оптимизация-v370">Оптимизация</a> •
   <a href="#-стек-мосты-и-диагностика">Стек и модули</a> •
   <a href="#-справочник-cli">CLI-команды</a> •
   <a href="#-архитектура">Архитектура</a> •
@@ -119,7 +119,7 @@ flowchart LR
 
 ---
 
-## 🚀 Полная оптимизация (`v369`)
+## 🚀 Полная оптимизация (`v370`)
 
 Команда `kto.sh optimize` выполняет параллельный конвейер оптимизации с проверками безопасности и прогресс-баром:
 
@@ -128,16 +128,19 @@ flowchart LR
 - Идемпотентный выбор `GRUB_DEFAULT=saved` с парсингом и `--id`, и `$menuentry_id_option` (Ubuntu 24.04) — без лишних пересборок `initramfs` и `update-grub`, если ядро уже выбрано.
 - На **Google Cloud** ядро и загрузчик провайдера не затрагиваются.
 
-### 2. Сеть, TCP/UDP стек и NIC (`opt_network_limits` + `opt_nic_tune`)
+### 2. Сеть, TCP/UDP стек и NIC (`opt_network_limits` + `opt_nic_tune` + `opt_service_priority`)
 - **BBR + `sch_fq`** с явной загрузкой `modprobe sch_fq` и `tcp_bbr`, сериализацией `sysctl` через `flock`.
-- **Масштабирование буферов и лимитов по объёму RAM** (`1–2 GB`, `4 GB`, `8+ GB`): `rmem_*`, `wmem_*`, `tcp_rmem`, `tcp_wmem`, `optmem_max`, `tcp_max_orphans`, `rps_sock_flow_entries`.
-- **Тюнинг низкой задержки и высокой конкурентности:** `fs.file-max = 2097152`, `fs.nr_open = 2097152`, `fs.inotify.*`, `net.core.somaxconn = 65535`, `netdev_max_backlog = 65536`, `netdev_budget = 600`, `netdev_budget_usecs = 8000`, `dev_weight = 128`, `tcp_notsent_lowat = 131072`, `tcp_fastopen = 3`, `tcp_mtu_probing = 1`, `tcp_slow_start_after_idle = 0`, `tcp_tw_reuse = 1`, `tcp_rfc1337 = 1`, ускоренная очистка `orphan`/`FIN`/`SYN`.
-- **Conntrack** под объём RAM (`256K` → `4M` записей + `hashsize = max / 4` в `/etc/modprobe.d/`) с TCP и UDP таймаутами (`nf_conntrack_udp_timeout = 30`, `stream = 120`) без сброса живых соединений.
+- **Масштабирование буферов и лимитов по объёму RAM** (`1–2 GB`, `4 GB`, `8+ GB`): `rmem_*`, `wmem_*`, `tcp_rmem`, `tcp_wmem`, `optmem_max`, `tcp_max_orphans`, `rps_sock_flow_entries`, `netdev_budget` (`600`→`1200`), `netdev_budget_usecs` (`8000`→`16000`), `tcp_limit_output_bytes` (`256 KB`→`1 MB`), плюс автоподъём `rmem_default`/`wmem_default` до `4 MB`/`8 MB` на профилях `node` с `Hysteria2`.
+- **Тюнинг низкой задержки и высокой конкурентности:** `fs.file-max = 2097152`, `fs.nr_open = 2097152`, `fs.inotify.*`, `kernel.sched_autogroup_enabled = 0`, `net.core.somaxconn = 65535`, `netdev_max_backlog = 65536`, `dev_weight = 128`, `tcp_autocorking = 0`, `tcp_notsent_lowat = 32768`, `udp_rmem_min = 65536`, `udp_wmem_min = 65536`, `tcp_fastopen = 3`, `tcp_mtu_probing = 1`, `tcp_slow_start_after_idle = 0`, `tcp_tw_reuse = 1`, `tcp_rfc1337 = 1`, ускоренная очистка `orphan`/`FIN`/`SYN`.
+- **Conntrack** под объём RAM (`256K` → `4M` записей + `hashsize = max / 4` в `/etc/modprobe.d/`) с TCP/UDP таймаутами (`nf_conntrack_udp_timeout = 30`, `stream = 120`) и `nf_conntrack_tcp_be_liberal = 1` без сброса живых соединений.
 - **Persistent NIC-тюнинг (`kto-nic-tune.service`):**
-  - `txqueuelen 4096`, расширение RX/TX ring buffers через `ethtool -G` (до `4096`).
-  - Для `RXQ = 1` и `>1` CPU — IRQ-aware маска RPS (исключает занятое IRQ-ядро по `/proc/interrupts`, поддерживает `>32` ядер) + RFS + `tc qdisc fq` (`flow_limit 2048` на профилях с Hysteria2).
-  - Для `RXQ > 1` — `mq` + per-queue `fq` (с корректным hex-индексом для `>=10` очередей) и отключение RPS ради аппаратного RSS.
+  - `txqueuelen 4096`, расширение RX/TX ring buffers через `ethtool -G` (до `4096`), авто-NAPI batching (`napi_defer_hard_irqs=1`, `gro_flush_timeout=10000`) на `r8169` с малым RX-буфером (`<=512`).
+  - Для `RXQ = 1` и `>1` CPU — IRQ-aware маска RPS (исключает занятое IRQ-ядро по `/proc/interrupts`, поддерживает `>32` ядер) + RFS + `tc qdisc fq` (`limit 131072`, `flow_limit 4096` / `8192` для Hysteria2 на `>=3 GB`).
+  - Для `RXQ > 1` — `mq` + per-queue `fq` (`65536/4096/16384/1023`, hex-индекс для `>=10` очередей) и отключение RPS ради аппаратного RSS.
+  - **Loopback `CT --notrack`** (`/etc/nftables.d/kto-lo-notrack.nft`, `table inet kto_lo_notrack`) — снимает overhead conntrack с локального трафика Xray ↔ SelfSteal Caddy.
+  - **Bare-metal C-states:** на физических серверах (`systemd-detect-virt == none`, `>=4` CPU) автоматически отключаются глубокие состояния сна CPU (`latency >= 100 us`).
   - **Автоматическая защита шейпера:** если на интерфейсе активен `htb` (`kto-haproxy-bandwidth`), root qdisc не перезаписывается.
+- **Приоритет критичных сервисов (`opt_service_priority`, CLI `service-priority`):** `kto-remna-priority.timer` каждые 5 минут удерживает `rw-core` на `nice -5` после любых hot-reload панели (пропуская `/tmp/*`), а на `whitelist` HAProxy работает с `Nice=-5`.
 - **`chrony`**, **`irqbalance`** (при `>1` CPU), **`cpufrequtils` + `performance` governor** (на `node` и `whitelist`).
 - **DNS Guard** (с сохранением рабочего системного DNS и защитой GCloud) и контроль `IPv6` (отключение на `whitelist`).
 
@@ -145,13 +148,15 @@ flowchart LR
 - **ZRAM** (`zstd`/`lz4`) для серверов `<= 16 GiB RAM` без swap (`swappiness = 100` при активном ZRAM, иначе `10`).
 - **Резервный `/swapfile`** (`1G` при `<=1G` RAM, `2G` иначе, `pri=10`): создаётся автоматически, если ZRAM недоступен на ядре и на `/` свободно `>= 6 GiB` (пропускается на `btrfs`/`zfs`/`tmpfs`/`overlay`).
 - **Автоподбор `GOMEMLIMIT`** для `remnanode` (`768MiB` → `14GiB` по RAM) с точным таргетингом сервиса `remnanode` и проверкой `docker compose config`.
+- **Файловая система и чистка сервисов:** автоматический `noatime` на `/` (`opt_noatime_root`, live remount + `/etc/fstab` с бэкапом) и безопасная маскировка фонового bloat (`opt_disable_bloat`: `ModemManager`, `udisks2`, `packagekit`, `fwupd`, `apport`, плюс `multipathd`/`mdmonitor*` только при отсутствии активных multipath/RAID) с `systemctl reset-failed`.
 - **Ограничение логов:** `journald` (`256M`, `SystemKeepFree=512M`, `7day`), `logrotate` для `kto-tune.log` и `antiscanner_update.log`, Docker `json-file` (`20m x 3`) для демона и существующего контейнера `remnanode`.
-- **Авто-харденинг SelfSteal Caddy:** таймауты (`read_header 5s`, `idle 15s`, `max_header_size 64KB`), отключение CPU-затратного `encode gzip` и валидация `caddy validate` с откатом при ошибке.
+- **Авто-харденинг SelfSteal Caddy (`v2`):** таймауты (`read_header 3s`, `idle 5s`, `max_header_size 64KB`, автоапгрейд `v1`→`v2`), отключение CPU-затратного `encode gzip` и валидация `caddy validate` с откатом при ошибке.
 - **Аварийная очистка диска** (`emergency_storage_cleanup` / `disk-clean`) с защитой живых сокетов `systemd-private-*` и `ssh-*`.
 
 ### 4. Безопасность и защита от абузов
-- **AntiScanner `O(1)` на `nftables` (`kto-antiscanner-nft.service`):** схлопывает CIDR через Python `ipaddress.collapse_addresses`, отклоняет `/0` и битые фиды до взятия блокировок, применяет `table inet kto_antiscanner` (`flags interval`, priority `-10`) с гарантированным пропуском `lo`, `established,related`, доверенных IP и всех SSH-портов. Автоматически вычищает старые правила `AntiScanner-Block` из UFW (включая hex-комментарии) и умеет откатываться на UFW при отсутствии `nft`.
-- **Анти-спам (защита от Spamhaus XBL/CSS):** исходящая блокировка SMTP (`25, 465, 587, 2525` TCP/UDP, комментарий `kto-block-smtp`) и `ufw logging off` (защита от разрастания `/var/log/ufw.log`).
+- **AntiScanner `O(1)` на `nftables` (`kto-antiscanner-nft.service`):** схлопывает CIDR через Python `ipaddress.collapse_addresses`, отклоняет `/0` и битые фиды до взятия блокировок, применяет `table inet kto_antiscanner` (`flags interval`, priority `-10`) с гарантированным пропуском `lo`, `established,related`, доверенных IP и всех SSH-портов, плюс авто-рестарт при сетевых сбоях (`Restart=on-failure`, `StartLimitBurst=3`). Автоматически вычищает старые правила `AntiScanner-Block` из UFW (включая hex-комментарии) и умеет откатываться на UFW при отсутствии `nft`.
+- **Изоляция порта ноды (`1488/tcp`):** по умолчанию `opt_firewall` и `system_check_firewall` разрешают `NODE_PORT` строго с `PANEL_IP` (`comment 'kto-panel'`) и удаляют старое открытое правило `1488/tcp Anywhere` (отключается через `KTO_NODE_PORT_OPEN_ANY=1`).
+- **Анти-спам (защита от Spamhaus XBL/CSS и UCEPROTECT):** исходящая блокировка SMTP (`25, 465, 587, 2525` TCP/UDP, комментарий `kto-block-smtp`) и `ufw logging off` (защита от разрастания `/var/log/ufw.log`).
 - **Torrent Guard v3:** автоустановка на не-GCloud `node` в режиме `--engine kernel --mode enforce --ttl 600` (нулевой расход RAM, опционально слой nDPId) — см. [`docs/torrent-guard.md`](docs/torrent-guard.md).
 - **Fail2ban** с allowlist для `whitelist`-мостов и **SSH Firewall Guard** (приоритет правила SSH на позиции `[1]` в UFW под `flock`).
 
@@ -186,7 +191,8 @@ flowchart LR
 | `status` | — | Панель текущего состояния системы |
 | `mode` | `config` | Смена режима (`node` / `whitelist` / `panel`) и профиля ноды |
 | `settings` | — | Меню системы и SSH |
-| `nic-tune` | `opt-nic` | Настройка NIC: RPS/RFS, `mq`/`fq`, `txqueuelen`, ring buffers |
+| `nic-tune` | `opt-nic` | Настройка NIC: RPS/RFS, `mq`/`fq`, `txqueuelen`, ring buffers, `r8169` NAPI, bare-metal C-states и loopback `NOTRACK` |
+| `service-priority` | `remna-priority`, `opt-priority` | Приоритет `nice -5` для `rw-core` (с таймером 5 мин) и HAProxy |
 | `conntrack-fix` | `fix-conntrack`, `conntrack-optimize` | Увеличение таблицы conntrack без сброса соединений |
 | `zram` | `memory-guard` | Установка и активация ZRAM swap |
 | `dns` | `dns-guard` | Проверка и настройка резервного DNS |
@@ -291,6 +297,11 @@ flowchart LR
 |---|---|---|
 | `KTO_ANTISCANNER_BACKEND` | `auto` | Бэкенд AntiScanner: `auto` (`nftables` с fallback на `ufw`), `nft` или `ufw` |
 | `KTO_BLOCK_SMTP` | `1` | Блокировать исходящие SMTP-порты `25, 465, 587, 2525` в UFW (`0` — отключить) |
+| `KTO_NODE_PORT_OPEN_ANY` | `0` | `1` отключает привязку `NODE_PORT` (`1488/tcp`) к `PANEL_IP` и открывает порт для всех |
+| `KTO_LO_NOTRACK` | `1` | Включать `CT --notrack` на интерфейсе `lo` через `nftables` (`0` — отключить) |
+| `KTO_DISABLE_DEEP_CSTATES` | `1` | Отключать глубокие C-states (`>=100us`) на физических серверах (`0` — отключить) |
+| `KTO_SERVICE_PRIORITY` | `1` | Удерживать `rw-core` / HAProxy на `nice -5` (`0` — отключить) |
+| `KTO_NOATIME_ROOT` / `KTO_DISABLE_BLOAT` | `1` / `1` | Включать `noatime` на `/` и маскировать лишние фоновые сервисы |
 | `KTO_UFW_LOGGING` | `off` | Режим логирования UFW (`off` защищает `/var/log/ufw.log` от переполнения) |
 | `KTO_SWAPFILE_FALLBACK` | `1` | Создавать резервный `/swapfile`, если ZRAM недоступен (`0` — отключить) |
 | `KTO_HAPROXY_FASTPATH` | `1` | Включать stateless `CT --notrack` fastpath для HAProxy в режиме `whitelist` |
@@ -338,7 +349,7 @@ flowchart LR
 
 ## 🧪 Тестирование
 
-В репозитории **22 тестовых модуля (518 unit-тестов)**, проверяющих профили, оптимизации, GCloud-защиту, HAProxy, Nginx, Torrent Guard, SSH-мастера, коллектор, биллинг и мониторинг прокси.
+В репозитории **23 тестовых модуля (528 unit-тестов)**, проверяющих профили, оптимизации, GCloud-защиту, HAProxy, Nginx, Torrent Guard, SSH-мастера, коллектор, биллинг и мониторинг прокси.
 
 ```bash
 bash scripts/check.sh

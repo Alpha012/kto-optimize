@@ -67,9 +67,9 @@ def run_kto_bash(snippet: str, timeout: int = 30) -> subprocess.CompletedProcess
 class V369StaticTests(unittest.TestCase):
     def test_version_pinned_and_build_v369_synced(self):
         self.assertIn('SCRIPT_VERSION="1.4.8.8"', KTO)
-        self.assertIn('SCRIPT_BUILD="v369"', KTO)
-        self.assertIn('KTO_HAPROXY_FIREWALL_BUILD="v369"', KTO)
-        self.assertIn('PUSH_BUILD="v369"', PUSH)
+        self.assertIn('SCRIPT_BUILD="v370"', KTO)
+        self.assertIn('KTO_HAPROXY_FIREWALL_BUILD="v370"', KTO)
+        self.assertIn('PUSH_BUILD="v370"', PUSH)
         self.assertNotIn("vm.swappiness = 1", KTO)
         self.assertNotIn("vm.swappiness = 1", PUSH)
 
@@ -380,7 +380,7 @@ memory_total_mb() { echo 1024; }
 opt_network_limits
 grep -Fxq 'net.ipv4.tcp_max_orphans = 65536' "$KTO_TUNING_SYSCTL_CONF"
 grep -Fxq 'net.core.rps_sock_flow_entries = 32768' "$KTO_TUNING_SYSCTL_CONF"
-grep -Fxq 'net.ipv4.tcp_notsent_lowat = 131072' "$KTO_TUNING_SYSCTL_CONF"
+grep -Fxq 'net.ipv4.tcp_notsent_lowat = 32768' "$KTO_TUNING_SYSCTL_CONF"
 grep -Fxq 'fs.nr_open = 2097152' "$KTO_TUNING_SYSCTL_CONF"
 grep -Fxq 'net.netfilter.nf_conntrack_udp_timeout = 30' "$KTO_CONNTRACK_SYSCTL_CONF"
 grep -Fxq 'net.netfilter.nf_conntrack_udp_timeout_stream = 120' "$KTO_CONNTRACK_SYSCTL_CONF"
@@ -416,6 +416,7 @@ SUDO=()
 LOG_FILE="$root/kto.log"
 KTO_NIC_TUNE_SCRIPT="$root/kto-nic-tune.sh"
 KTO_NIC_TUNE_UNIT="$root/kto-nic-tune.service"
+KTO_LO_NOTRACK_NFT_FILE="$root/lo-notrack.nft"
 KTO_NIC_TUNE_SKIP_APPLY=1
 command_exists() { [[ "$1" == cmp ]]; }
 cmd() { return 0; }
@@ -427,7 +428,7 @@ memory_total_mb() { echo 4096; }
 opt_nic_tune
 bash -n "$KTO_NIC_TUNE_SCRIPT"
 grep -Fq 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' "$KTO_NIC_TUNE_SCRIPT"
-grep -Fq 'FQ_FLOW_LIMIT="${KTO_FQ_FLOW_LIMIT:-2048}"' "$KTO_NIC_TUNE_SCRIPT"
+grep -Fq 'FQ_FLOW_LIMIT="${KTO_FQ_FLOW_LIMIT:-8192}"' "$KTO_NIC_TUNE_SCRIPT"
 NIC_RUN="$root/nic-run.sh"
 sed '/^PATH=/d' "$KTO_NIC_TUNE_SCRIPT" > "$NIC_RUN"
 chmod +x "$NIC_RUN"
@@ -476,7 +477,7 @@ PATH="$bin:$PATH" KTO_SYS_NET="$root/sys" KTO_PROC_DIR="$root/proc" KTO_CPU_COUN
 [[ "$(cat "$root/proc/sys/net/core/rps_sock_flow_entries")" == "65536" ]]
 grep -Fxq 'ip link set dev eth0 txqueuelen 4096' "$events"
 grep -Fxq 'ethtool -G eth0 rx 4096 tx 4096' "$events"
-grep -Fxq 'tc qdisc replace dev eth0 root fq limit 65536 flow_limit 2048 buckets 8192' "$events"
+grep -Fxq 'tc qdisc replace dev eth0 root fq limit 131072 flow_limit 8192 buckets 32768 orphan_mask 2047' "$events"
 
 # Case 2: CORES=64, busy IRQ on CPU 0 -> ffffffff,fffffffe
 printf '           ' > "$root/proc/interrupts"
@@ -508,7 +509,7 @@ EOF
 chmod +x "$bin/tc"
 PATH="$bin:$PATH" KTO_SYS_NET="$root/sys" KTO_PROC_DIR="$root/proc" KTO_CPU_COUNT=12 bash "$NIC_RUN"
 grep -Fxq 'tc qdisc replace dev eth0 root handle 1: mq' "$events"
-grep -Fxq 'tc qdisc replace dev eth0 parent 1:c fq limit 32768 flow_limit 512 buckets 4096' "$events"
+grep -Fxq 'tc qdisc replace dev eth0 parent 1:c fq limit 65536 flow_limit 4096 buckets 16384 orphan_mask 1023' "$events"
 [[ "$(cat "$root/sys/eth0/queues/rx-0/rps_cpus")" == "0" ]]
 [[ "$(cat "$root/sys/eth0/queues/rx-0/rps_flow_cnt")" == "5461" ]]
 '''
@@ -752,7 +753,7 @@ cat > "$KTO_SELFSTEAL_CADDYFILE" <<'EOF'
 }
 EOF
 harden_selfsteal_caddy >/dev/null
-grep -Fq '# kto-selfsteal-timeouts-v1' "$KTO_SELFSTEAL_CADDYFILE"
+grep -Fq '# kto-selfsteal-timeouts-v2' "$KTO_SELFSTEAL_CADDYFILE"
 grep -Fq '# encode gzip (disabled by kto-opt)' "$KTO_SELFSTEAL_CADDYFILE"
 ! grep -Eq '^[[:space:]]*encode[[:space:]]+gzip' "$KTO_SELFSTEAL_CADDYFILE"
 # Second run is a no-op
@@ -913,7 +914,7 @@ systemctl() { :; }
 optimize_apply_system
 grep -Fxq 'net.core.rmem_default = 131072' "$KTO_TUNING_SYSCTL_CONF"
 grep -Fxq 'net.core.rmem_max = 16777216' "$KTO_TUNING_SYSCTL_CONF"
-grep -Fxq 'net.ipv4.tcp_notsent_lowat = 131072' "$KTO_TUNING_SYSCTL_CONF"
+grep -Fxq 'net.ipv4.tcp_notsent_lowat = 32768' "$KTO_TUNING_SYSCTL_CONF"
 grep -Fxq 'net.ipv4.tcp_max_orphans = 65536' "$KTO_TUNING_SYSCTL_CONF"
 ! grep -Fq 'vm.swappiness = 1' "$KTO_TUNING_SYSCTL_CONF"
 ! grep -Fq 'rmem_default = 1048576' "$KTO_TUNING_SYSCTL_CONF"

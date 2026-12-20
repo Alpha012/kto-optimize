@@ -41,11 +41,11 @@ def run_kto_bash(snippet: str, *, timeout: int = 30) -> subprocess.CompletedProc
 
 
 class CleanupFixesTests(unittest.TestCase):
-    def test_version_pinned_and_build_v369_synced(self):
+    def test_version_pinned_and_build_v370_synced(self):
         self.assertIn('SCRIPT_VERSION="1.4.8.8"', KTO)
         self.assertNotIn("1.4.8.10", KTO)
-        self.assertIn('SCRIPT_BUILD="v369"', KTO)
-        self.assertIn('KTO_HAPROXY_FIREWALL_BUILD="v369"', KTO)
+        self.assertIn('SCRIPT_BUILD="v370"', KTO)
+        self.assertIn('KTO_HAPROXY_FIREWALL_BUILD="v370"', KTO)
         self.assertNotIn("v349", KTO)
         self.assertNotIn("v360", KTO)
 

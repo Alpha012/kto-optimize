@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-PUSH_BUILD="v369"
+PUSH_BUILD="v370"
 KTO_SSH_PORT_FILE="${KTO_SSH_PORT_FILE:-/etc/kto-ssh-port}"
 KTO_UFW_LOCK_FILE="${KTO_UFW_LOCK_FILE:-/run/lock/kto-ufw.lock}"
 KTO_SYSCTL_LOCK_FILE="${KTO_SYSCTL_LOCK_FILE:-/run/lock/kto-sysctl.lock}"
@@ -2335,6 +2335,7 @@ optimize_ensure_hostname_hosts() {
 
 optimize_apply_system() {
     local tmp sock_def sock_max tcp_rdef tcp_wdef tcp_max optmem_max mem_mb tcp_max_orphans rfs_entries gov_file
+    local netdev_budget netdev_budget_usecs tcp_limit_output_bytes
     [[ "${EUID:-$(id -u)}" == "0" ]] || return 1
 
     optimize_ensure_hostname_hosts
@@ -2358,8 +2359,14 @@ optimize_apply_system() {
     fi
     if (( mem_mb > 0 && mem_mb < 3072 )); then
         rfs_entries=32768
+        netdev_budget=600
+        netdev_budget_usecs=8000
+        tcp_limit_output_bytes=262144
     else
         rfs_entries=65536
+        netdev_budget=1200
+        netdev_budget_usecs=16000
+        tcp_limit_output_bytes=1048576
     fi
 
     tmp="$(mktemp)"
@@ -2368,12 +2375,13 @@ fs.file-max = 2097152
 fs.nr_open = 2097152
 fs.inotify.max_user_instances = 8192
 fs.inotify.max_user_watches = 524288
+kernel.sched_autogroup_enabled = 0
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.core.somaxconn = 65535
 net.core.netdev_max_backlog = 65536
-net.core.netdev_budget = 600
-net.core.netdev_budget_usecs = 8000
+net.core.netdev_budget = ${netdev_budget}
+net.core.netdev_budget_usecs = ${netdev_budget_usecs}
 net.core.dev_weight = 128
 net.core.rps_sock_flow_entries = ${rfs_entries}
 net.ipv4.tcp_max_syn_backlog = 262144
@@ -2386,7 +2394,9 @@ net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_no_metrics_save = 1
-net.ipv4.tcp_notsent_lowat = 131072
+net.ipv4.tcp_autocorking = 0
+net.ipv4.tcp_notsent_lowat = 32768
+net.ipv4.tcp_limit_output_bytes = ${tcp_limit_output_bytes}
 net.ipv4.tcp_orphan_retries = 1
 net.ipv4.tcp_retries2 = 8
 net.ipv4.tcp_syn_retries = 3
@@ -2396,8 +2406,8 @@ net.ipv4.ip_local_port_range = 10000 65535
 net.ipv4.tcp_keepalive_time = 600
 net.ipv4.tcp_keepalive_intvl = 30
 net.ipv4.tcp_keepalive_probes = 5
-net.ipv4.udp_rmem_min = 8192
-net.ipv4.udp_wmem_min = 8192
+net.ipv4.udp_rmem_min = 65536
+net.ipv4.udp_wmem_min = 65536
 net.core.rmem_default = ${sock_def}
 net.core.rmem_max = ${sock_max}
 net.core.wmem_default = ${sock_def}
