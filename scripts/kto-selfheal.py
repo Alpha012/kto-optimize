@@ -239,7 +239,7 @@ def parse_kto_raw_out_ips(iptables_output: str) -> Tuple[bool, Set[str]]:
 
 
 def parse_ss_listening_ports(ss_output: str) -> Tuple[Set[int], Set[int], Dict[str, Set[int]]]:
-    """Parse `ss -H -tulnp` output -> (tcp_ports, udp_ports, proc_to_ports)."""
+    """Parse `ss -H -tulnp` or `ss -H -tln` output -> (tcp_ports, udp_ports, proc_to_ports)."""
     tcp_ports: Set[int] = set()
     udp_ports: Set[int] = set()
     proc_ports: Dict[str, Set[int]] = {}
@@ -247,11 +247,21 @@ def parse_ss_listening_ports(ss_output: str) -> Tuple[Set[int], Set[int], Dict[s
         parts = line.split()
         if len(parts) < 5:
             continue
-        proto = parts[0].lower()
-        state = parts[1].upper()
+        first = parts[0].lower()
+        if first in ("tcp", "tcp4", "tcp6", "udp", "udp4", "udp6"):
+            # `ss -H -tuln[p]` format: Netid State Recv-Q Send-Q Local Peer [Process]
+            proto = first
+            state = parts[1].upper()
+            local_addr = parts[4]
+        elif first == "listen":
+            # `ss -H -tln[p]` format (single-protocol omits Netid): State Recv-Q Send-Q Local Peer [Process]
+            proto = "tcp"
+            state = "LISTEN"
+            local_addr = parts[3]
+        else:
+            continue
         if proto.startswith("tcp") and state != "LISTEN":
             continue
-        local_addr = parts[4]
         port_str = local_addr.rsplit(":", 1)[-1]
         if not port_str.isdigit():
             continue

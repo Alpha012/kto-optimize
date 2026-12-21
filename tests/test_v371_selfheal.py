@@ -470,8 +470,24 @@ class V371SelfHealEngineTests(unittest.TestCase):
         engine, _ = self._make_engine(fake, {"MACHINE_MODE": "whitelist"})
         engine.check_haproxy_bridge()
         cmds = [c for c, _ in fake.commands]
+        self.assertNotIn("haproxy_ports", engine.state.get("fail_streaks", {}))
+        self.assertFalse(any(c == ("systemctl", "restart", "haproxy.service") for c in cmds))
         self.assertIn((sh.DEFAULT_HAPROXY_FASTPATH_SCRIPT, "apply"), cmds)
         self.assertIn("200.234.81.213", engine.events[-1].summary)
+
+        # Verify both ss -H -tln (5-col) and ss -H -tulnp (6-col) parse cleanly
+        t1, u1, _ = sh.parse_ss_listening_ports(
+            "LISTEN 0 65535 80.93.187.236:443 0.0.0.0:*\nLISTEN 0 65535 [::]:20001 [::]:*\n"
+        )
+        self.assertEqual(t1, {443, 20001})
+        self.assertEqual(u1, set())
+        t2, u2, p2 = sh.parse_ss_listening_ports(
+            'tcp LISTEN 0 511 0.0.0.0:1488 0.0.0.0:* users:(("node",pid=1,fd=3))\n'
+            'udp UNCONN 0 0 *:443 *:* users:(("rw-core",pid=2,fd=4))\n'
+        )
+        self.assertEqual(t2, {1488})
+        self.assertEqual(u2, {443})
+        self.assertEqual(p2["rw-core"], {443})
 
         # Inactive haproxy + invalid config -> calls kto-haproxy-guard repair
         hp_state["active"] = False
