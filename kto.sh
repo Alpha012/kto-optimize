@@ -7,7 +7,7 @@ IFS=$'\n\t'
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 KTO_RAW_BASE="${KTO_RAW_BASE:-https://raw.githubusercontent.com/Alpha012/kto-optimize/main}"
 SCRIPT_VERSION="1.4.8.8"
-SCRIPT_BUILD="v370"
+SCRIPT_BUILD="v371"
 NODE_PORT="${KTO_NODE_PORT:-1488}"
 PANEL_IP="${KTO_PANEL_IP:-64.188.91.72}"
 WARP_INSTALL_URL="${KTO_WARP_INSTALL_URL:-https://raw.githubusercontent.com/tagashi666/vps-warp/main/warp_install.sh}"
@@ -97,6 +97,13 @@ KTO_REMNA_PRIORITY_SCRIPT="${KTO_REMNA_PRIORITY_SCRIPT:-/usr/local/sbin/kto-remn
 KTO_REMNA_PRIORITY_UNIT="${KTO_REMNA_PRIORITY_UNIT:-/etc/systemd/system/kto-remna-priority.service}"
 KTO_REMNA_PRIORITY_TIMER_UNIT="${KTO_REMNA_PRIORITY_TIMER_UNIT:-/etc/systemd/system/kto-remna-priority.timer}"
 KTO_REMNA_PRIORITY_TIMER="${KTO_REMNA_PRIORITY_TIMER:-kto-remna-priority.timer}"
+KTO_SELFHEAL_SCRIPT="${KTO_SELFHEAL_SCRIPT:-/usr/local/sbin/kto-selfheal.py}"
+KTO_SELFHEAL_CONF="${KTO_SELFHEAL_CONF:-/etc/kto-selfheal.conf}"
+KTO_SELFHEAL_UNIT="${KTO_SELFHEAL_UNIT:-/etc/systemd/system/kto-selfheal.service}"
+KTO_SELFHEAL_TIMER_UNIT="${KTO_SELFHEAL_TIMER_UNIT:-/etc/systemd/system/kto-selfheal.timer}"
+KTO_SELFHEAL_TIMER="${KTO_SELFHEAL_TIMER:-kto-selfheal.timer}"
+KTO_SELFHEAL_STATE_DIR="${KTO_SELFHEAL_STATE_DIR:-/var/lib/kto-selfheal}"
+KTO_SELFHEAL_LOG_FILE="${KTO_SELFHEAL_LOG_FILE:-/var/log/kto-selfheal.log}"
 HAPROXY_RESERVED_PORTS_SYSCTL_CONF="/etc/sysctl.d/99-z-kto-haproxy-ports.conf"
 HAPROXY_CONFIG_FILE="${KTO_HAPROXY_CONFIG:-/etc/haproxy/haproxy.cfg}"
 HAPROXY_BACKUP_DIR="${KTO_HAPROXY_BACKUP_DIR:-/var/backups/kto-haproxy}"
@@ -5171,7 +5178,7 @@ PY
 
 opt_disable_bloat() {
     local unit load_state has_mdraid=0 has_multipath=0 mdstat="${KTO_PROC_MDSTAT:-/proc/mdstat}"
-    local -a units=(ModemManager.service udisks2.service packagekit.service fwupd.service apport.service)
+    local -a units=(ModemManager.service udisks2.service packagekit.service fwupd.service fwupd-refresh.timer fwupd-refresh.service apport.service)
     [[ "${KTO_DISABLE_BLOAT:-1}" == "1" ]] || return 0
     command_exists systemctl || return 0
 
@@ -5245,6 +5252,16 @@ $ANTISCANNER_LOG_FILE {
     delaycompress
     copytruncate
 }
+
+$KTO_SELFHEAL_LOG_FILE {
+    size 5M
+    rotate 3
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+}
 EOF
     if command_exists logrotate; then
         cmd "${SUDO[@]}" logrotate "$KTO_LOGROTATE_CONF" || true
@@ -5270,6 +5287,7 @@ EOF
     if "${SUDO[@]}" test -s "${KTO_SELFSTEAL_CADDYFILE:-/opt/caddy/Caddyfile}" 2>/dev/null; then
         harden_selfsteal_caddy || true
     fi
+    opt_selfheal || true
 }
 
 print_disk_usage_top() {
@@ -6363,6 +6381,70 @@ EOF
     fi
 }
 
+opt_selfheal() {
+    local unit_updated=0 timer_updated=0 conf_created=0
+    [[ "${KTO_SELFHEAL:-1}" == "1" ]] || return 0
+    if [[ "$MACHINE_MODE" != "node" && "$MACHINE_MODE" != "whitelist" && "${KTO_SELFHEAL_FORCE:-0}" != "1" ]]; then
+        return 0
+    fi
+    command_exists python3 || return 0
+
+    cmd "${SUDO[@]}" mkdir -p "$(dirname "$KTO_SELFHEAL_SCRIPT")" "$(dirname "$KTO_SELFHEAL_CONF")" "$(dirname "$KTO_SELFHEAL_UNIT")" "$KTO_SELFHEAL_STATE_DIR" || true
+    install_asset_file "scripts/kto-selfheal.py" "$KTO_SELFHEAL_SCRIPT" 0755 bounded || return 1
+
+    if ! "${SUDO[@]}" test -s "$KTO_SELFHEAL_CONF" 2>/dev/null; then
+        write_root_file_mode_if_changed 0600 "$KTO_SELFHEAL_CONF" <<EOF
+# kto-selfheal configuration (${SCRIPT_BUILD})
+# Optional Telegram alerts (leave empty for local logging only):
+TG_BOT_TOKEN=""
+TG_CHAT_ID=""
+MACHINE_MODE="${MACHINE_MODE}"
+NODE_PROFILE="${NODE_PROFILE}"
+NODE_PORT="${NODE_PORT}"
+REMNA_CONTAINER="${REMNA_CONTAINER}"
+EOF
+        conf_created="$ROOT_FILE_UPDATED"
+    fi
+
+    write_root_file_if_changed "$KTO_SELFHEAL_UNIT" <<EOF
+[Unit]
+Description=kto-selfheal lightweight fleet watchdog (${SCRIPT_BUILD})
+After=network-online.target docker.service haproxy.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env python3 ${KTO_SELFHEAL_SCRIPT} run
+Nice=10
+IOSchedulingClass=best-effort
+TimeoutStartSec=90
+EOF
+    unit_updated="$ROOT_FILE_UPDATED"
+
+    write_root_file_if_changed "$KTO_SELFHEAL_TIMER_UNIT" <<EOF
+[Unit]
+Description=Run kto-selfheal watchdog every 2 minutes
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=2min
+AccuracySec=15s
+RandomizedDelaySec=10s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+EOF
+    timer_updated="$ROOT_FILE_UPDATED"
+
+    if (( unit_updated == 1 || timer_updated == 1 )) && command_exists systemctl; then
+        cmd "${SUDO[@]}" systemctl daemon-reload || true
+    fi
+    if command_exists systemctl; then
+        cmd "${SUDO[@]}" systemctl enable --now "$KTO_SELFHEAL_TIMER" || true
+    fi
+    (( unit_updated == 1 || timer_updated == 1 || conf_created == 1 )) && ok "SelfHeal watchdog (${KTO_SELFHEAL_TIMER}) настроен" || true
+}
+
 opt_network_limits() {
     local sock_def sock_max tcp_rdef tcp_wdef tcp_max optmem_max mem_mb tcp_max_orphans rfs_entries
     local netdev_budget netdev_budget_usecs tcp_limit_output_bytes
@@ -7439,7 +7521,7 @@ ensure_haproxy_firewall_guard() {
     [[ -n "$listener_ports" ]] || return 0
 
     if "${SUDO[@]}" test -x "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null &&
-        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v370"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
+        "${SUDO[@]}" grep -Fqx 'KTO_HAPROXY_FIREWALL_BUILD="v371"' "$HAPROXY_FIREWALL_MANAGER" 2>/dev/null; then
         manager_current=1
     fi
     if "${SUDO[@]}" test -s "$HAPROXY_FIREWALL_UNIT" 2>/dev/null &&
@@ -7452,7 +7534,7 @@ ensure_haproxy_firewall_guard() {
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-KTO_HAPROXY_FIREWALL_BUILD="v370"
+KTO_HAPROXY_FIREWALL_BUILD="v371"
 CONFIG="${KTO_HAPROXY_CONFIG:-/etc/haproxy/haproxy.cfg}"
 
 command -v ufw >/dev/null 2>&1 || exit 0
@@ -18681,6 +18763,9 @@ main() {
         conntrack-fix|fix-conntrack|conntrack-optimize) fix_conntrack_capacity_cli ;;
         nic-tune|opt-nic) header; need_root; opt_nic_tune ;;
         service-priority|remna-priority|opt-priority) header; need_root; opt_service_priority ;;
+        selfheal|self-heal|watchdog-heal) header; need_root; KTO_SELFHEAL_FORCE=1 opt_selfheal ;;
+        selfheal-status|self-heal-status) need_root; if [[ -x "$KTO_SELFHEAL_SCRIPT" ]]; then "${SUDO[@]}" python3 "$KTO_SELFHEAL_SCRIPT" status; else warn "kto-selfheal не установлен"; fi ;;
+        selfheal-run|self-heal-run) need_root; if [[ -x "$KTO_SELFHEAL_SCRIPT" ]]; then shift; "${SUDO[@]}" python3 "$KTO_SELFHEAL_SCRIPT" run "$@"; else warn "kto-selfheal не установлен"; fi ;;
         haproxy-fastpath|haproxy-notrack)
             header; require_whitelist_mode; need_root
             case "${2:-apply}" in

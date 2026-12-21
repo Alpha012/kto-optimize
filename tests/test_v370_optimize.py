@@ -11,17 +11,17 @@ ROOT = Path(__file__).resolve().parents[1]
 KTO = (ROOT / "kto.sh").read_text(encoding="utf-8")
 PUSH = (ROOT / "scripts" / "kto-stats-push.sh").read_text(encoding="utf-8")
 COMPANION_BUILDS = (
-    ("scripts/kto-additional-ips.sh", 'ADDITIONAL_IP_BUILD="v370"'),
-    ("scripts/kto-bypass-node.sh", 'BYPASS_NODE_BUILD="v370"'),
-    ("scripts/kto-dpi-preflight.py", 'DPI_PREFLIGHT_BUILD = "v370"'),
-    ("scripts/kto-haproxy-bandwidth.sh", 'HAPROXY_BANDWIDTH_BUILD="v370"'),
-    ("scripts/kto-haproxy-guard.sh", 'HAPROXY_GUARD_BUILD="v370"'),
-    ("scripts/kto-mobile443.sh", 'MOBILE443_BUILD="v370"'),
-    ("scripts/kto-remnawave-egress.sh", 'REMNA_EGRESS_BUILD="v370"'),
-    ("scripts/kto-return-root.py", 'RETURN_ROOT_BUILD = "v370"'),
-    ("scripts/kto-ssh-port-key.py", 'SSH_PORT_KEY_BUILD = "v370"'),
-    ("scripts/kto-stats-collector.py", 'COLLECTOR_BUILD = "v370"'),
-    ("scripts/kto-stats-push.sh", 'PUSH_BUILD="v370"'),
+    ("scripts/kto-additional-ips.sh", 'ADDITIONAL_IP_BUILD="v371"'),
+    ("scripts/kto-bypass-node.sh", 'BYPASS_NODE_BUILD="v371"'),
+    ("scripts/kto-dpi-preflight.py", 'DPI_PREFLIGHT_BUILD = "v371"'),
+    ("scripts/kto-haproxy-bandwidth.sh", 'HAPROXY_BANDWIDTH_BUILD="v371"'),
+    ("scripts/kto-haproxy-guard.sh", 'HAPROXY_GUARD_BUILD="v371"'),
+    ("scripts/kto-mobile443.sh", 'MOBILE443_BUILD="v371"'),
+    ("scripts/kto-remnawave-egress.sh", 'REMNA_EGRESS_BUILD="v371"'),
+    ("scripts/kto-return-root.py", 'RETURN_ROOT_BUILD = "v371"'),
+    ("scripts/kto-ssh-port-key.py", 'SSH_PORT_KEY_BUILD = "v371"'),
+    ("scripts/kto-stats-collector.py", 'COLLECTOR_BUILD = "v371"'),
+    ("scripts/kto-stats-push.sh", 'PUSH_BUILD="v371"'),
 )
 
 BASH = next(
@@ -77,8 +77,8 @@ def run_kto_bash(snippet: str, timeout: int = 30) -> subprocess.CompletedProcess
 class V370StaticTests(unittest.TestCase):
     def test_version_pinned_and_all_build_v370_markers_synced(self):
         self.assertIn('SCRIPT_VERSION="1.4.8.8"', KTO)
-        self.assertIn('SCRIPT_BUILD="v370"', KTO)
-        self.assertIn('KTO_HAPROXY_FIREWALL_BUILD="v370"', KTO)
+        self.assertIn('SCRIPT_BUILD="v371"', KTO)
+        self.assertIn('KTO_HAPROXY_FIREWALL_BUILD="v371"', KTO)
         for rel, marker in COMPANION_BUILDS:
             text = (ROOT / rel).read_text(encoding="utf-8")
             self.assertIn(marker, text, f"Missing {marker} in {rel}")

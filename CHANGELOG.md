@@ -2,6 +2,22 @@
 
 Версия скрипта закреплена на `1.4.8.8`; изменения отслеживаются по номеру сборки (`SCRIPT_BUILD`).
 
+## `v371` (2026-12-21)
+- **Автовосстанавливающий watchdog `kto-selfheal` (`scripts/kto-selfheal.py`, `opt_selfheal`, CLI `selfheal` / `selfheal-status` / `selfheal-run`):**
+  - Лёгкий демон на чистом Python 3 stdlib, запускается каждые 2 минуты через `kto-selfheal.timer` с `flock`-защитой от перекрытий, grace-периодом (`60s`) после старта контейнеров и жёстким anti-flap лимитом (не более `2` рестартов одного сервиса за `15` минут, после чего рестарты блокируются и уходит `CRITICAL`-алерт).
+  - **7 безопасных автопроверок и фиксов:**
+    1. Дрейф системного времени (`chronyc tracking`, порог `>=10s`) → `chronyc burst 4/4` + `chronyc makestep` (и автозапуск `chrony.service`).
+    2. Зависшие/остановленные контейнеры `remnanode` (`rw-core`, TCP `:NODE_PORT`, `:443` TCP/UDP или порт `rw-core` — корректно работает на Hysteria2-only нодах без Caddy) и `caddy-selfsteal` → перезапуск после 2 подряд провалов (или сразу при остановке) + немедленный возврат `rw-core nice -5`.
+    3. Сетевые и защитные таблицы/юниты: восстановление `nft inet kto_lo_notrack` и `inet kto_antiscanner`, перезапуск `kto-torrent-guard.service`, возврат `qdisc fq` при сбросе в `fq_codel`/`pfifo_fast` (с сохранением активного `htb`-шейпера), удержание `nice -5` для `rw-core` и `haproxy`.
+    4. Защита от переполнения диска `/` (`>=85%`): безопасная очистка (`journalctl --vacuum-size=128M`, `apt-get clean`, обрезка логов `>64 MB` с сохранением хвоста, `docker builder prune -af`), без удаления контейнеров/томов/`systemd-private-*`; при `>=90%` — `CRITICAL`-алерт.
+    5. Снятие зависших процессов `update-antiscanner.sh` (`>15` мин) и перезапуск `antiscanner-update.service`.
+    6. Защита HAProxy (как на `whitelist`-мостах, так и на `node` с активным `haproxy.service`): проверка активности и `bind`-портов, валидация `haproxy -c`, откат через `kto-haproxy-guard repair` при битом конфиге, а также автообнаружение дрейфа `KTO_RAW_OUT` (`kto-haproxy-fastpath.sh apply`, если в `NOTRACK` отсутствует актуальный backend IPv4 из `haproxy.cfg`).
+    7. Контроль заполнения `nf_conntrack` (`>=85%` → безопасный live-подъём до RAM-потолка и алерт) и упавших `systemd`-юнитов (автомаскировка `fwupd-refresh.{timer,service}` при замаскированном `fwupd.service`, однократный перезапуск упавших `kto-*` oneshot-юнитов, алерт по остальным).
+  - Опциональные Telegram-алерты (`TG_BOT_TOKEN` + `TG_CHAT_ID` в `/etc/kto-selfheal.conf`, с per-issue cooldown `30` мин) и ротация `/var/log/kto-selfheal.log` в `/etc/logrotate.d/kto`.
+  - Железные инварианты безопасности: никогда не трогает SSH-конфиг/порт/ключи, никогда не перезагружает сервер и не удаляет пользовательские конфиги/тома.
+- **Улучшения `opt_disable_bloat`:** добавлена маскировка `fwupd-refresh.timer` и `fwupd-refresh.service` рядом с `fwupd.service`, чтобы исключить `failed`-состояние таймера на Ubuntu.
+- Добавлены юнит- и Bash-тесты (`tests/test_v371_selfheal.py`).
+
 ## `v370` (2026-12-20)
 - **Сетевой low-latency тюнинг и NIC по умолчанию (`opt_network_limits` + `opt_nic_tune`):**
   - В базовый `sysctl` добавлены `kernel.sched_autogroup_enabled = 0`, `net.ipv4.tcp_autocorking = 0`, `net.ipv4.tcp_notsent_lowat = 32768`, `net.ipv4.udp_rmem_min = 65536`, `net.ipv4.udp_wmem_min = 65536`, а также RAM-масштабирование `netdev_budget` (`1200` / `16000` на `>=3 GB`) и `tcp_limit_output_bytes` (`1048576` на `>=3 GB`).

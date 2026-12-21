@@ -67,9 +67,9 @@ def run_kto_bash(snippet: str, timeout: int = 30) -> subprocess.CompletedProcess
 class V369StaticTests(unittest.TestCase):
     def test_version_pinned_and_build_v369_synced(self):
         self.assertIn('SCRIPT_VERSION="1.4.8.8"', KTO)
-        self.assertIn('SCRIPT_BUILD="v370"', KTO)
-        self.assertIn('KTO_HAPROXY_FIREWALL_BUILD="v370"', KTO)
-        self.assertIn('PUSH_BUILD="v370"', PUSH)
+        self.assertIn('SCRIPT_BUILD="v371"', KTO)
+        self.assertIn('KTO_HAPROXY_FIREWALL_BUILD="v371"', KTO)
+        self.assertIn('PUSH_BUILD="v371"', PUSH)
         self.assertNotIn("vm.swappiness = 1", KTO)
         self.assertNotIn("vm.swappiness = 1", PUSH)
 

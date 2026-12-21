@@ -477,8 +477,8 @@ class ProxyMonitorTests(unittest.TestCase):
         ))
 
     def test_kto_sh_wires_proxy_monitor_config_menu_and_build_v370(self):
-        self.assertIn('SCRIPT_BUILD="v370"', KTO)
-        self.assertEqual(collector.COLLECTOR_BUILD, "v370")
+        self.assertIn('SCRIPT_BUILD="v371"', KTO)
+        self.assertEqual(collector.COLLECTOR_BUILD, "v371")
         for needle in (
             "KTO_COLLECTOR_PROXY_MONITOR_ENABLED",
             "KTO_COLLECTOR_PROXY_BOT_TOKEN",

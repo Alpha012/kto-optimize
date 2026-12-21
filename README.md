@@ -14,16 +14,16 @@
     <img src="https://github.com/Alpha012/kto-optimize/actions/workflows/torrent-guard.yml/badge.svg" alt="Torrent Guard">
   </a>
   <img src="https://img.shields.io/badge/version-1.4.8.8-7c3aed?style=flat" alt="Version 1.4.8.8">
-  <img src="https://img.shields.io/badge/build-v370-10b981?style=flat" alt="Build v370">
+  <img src="https://img.shields.io/badge/build-v371-10b981?style=flat" alt="Build v371">
   <img src="https://img.shields.io/badge/OS-Ubuntu%20%7C%20Debian-E95420?style=flat&logo=ubuntu&logoColor=white" alt="Ubuntu / Debian">
   <img src="https://img.shields.io/badge/runtime-Bash%204%2B%20%7C%20Python%203-3776AB?style=flat&logo=gnubash&logoColor=white" alt="Bash + Python 3">
-  <img src="https://img.shields.io/badge/tests-528%20passing-22c55e?style=flat" alt="528 unit tests">
+  <img src="https://img.shields.io/badge/tests-539%20passing-22c55e?style=flat" alt="539 unit tests">
 </p>
 
 <p>
   <a href="#-быстрый-старт">Быстрый старт</a> •
   <a href="#-режимы-работы">Режимы работы</a> •
-  <a href="#-полная-оптимизация-v370">Оптимизация</a> •
+  <a href="#-полная-оптимизация-v371">Оптимизация</a> •
   <a href="#-стек-мосты-и-диагностика">Стек и модули</a> •
   <a href="#-справочник-cli">CLI-команды</a> •
   <a href="#-архитектура">Архитектура</a> •
@@ -119,7 +119,7 @@ flowchart LR
 
 ---
 
-## 🚀 Полная оптимизация (`v370`)
+## 🚀 Полная оптимизация (`v371`)
 
 Команда `kto.sh optimize` выполняет параллельный конвейер оптимизации с проверками безопасности и прогресс-баром:
 
@@ -148,8 +148,9 @@ flowchart LR
 - **ZRAM** (`zstd`/`lz4`) для серверов `<= 16 GiB RAM` без swap (`swappiness = 100` при активном ZRAM, иначе `10`).
 - **Резервный `/swapfile`** (`1G` при `<=1G` RAM, `2G` иначе, `pri=10`): создаётся автоматически, если ZRAM недоступен на ядре и на `/` свободно `>= 6 GiB` (пропускается на `btrfs`/`zfs`/`tmpfs`/`overlay`).
 - **Автоподбор `GOMEMLIMIT`** для `remnanode` (`768MiB` → `14GiB` по RAM) с точным таргетингом сервиса `remnanode` и проверкой `docker compose config`.
-- **Файловая система и чистка сервисов:** автоматический `noatime` на `/` (`opt_noatime_root`, live remount + `/etc/fstab` с бэкапом) и безопасная маскировка фонового bloat (`opt_disable_bloat`: `ModemManager`, `udisks2`, `packagekit`, `fwupd`, `apport`, плюс `multipathd`/`mdmonitor*` только при отсутствии активных multipath/RAID) с `systemctl reset-failed`.
-- **Ограничение логов:** `journald` (`256M`, `SystemKeepFree=512M`, `7day`), `logrotate` для `kto-tune.log` и `antiscanner_update.log`, Docker `json-file` (`20m x 3`) для демона и существующего контейнера `remnanode`.
+- **Файловая система и чистка сервисов:** автоматический `noatime` на `/` (`opt_noatime_root`, live remount + `/etc/fstab` с бэкапом) и безопасная маскировка фонового bloat (`opt_disable_bloat`: `ModemManager`, `udisks2`, `packagekit`, `fwupd`, `fwupd-refresh.{timer,service}`, `apport`, плюс `multipathd`/`mdmonitor*` только при отсутствии активных multipath/RAID) с `systemctl reset-failed`.
+- **Ограничение логов:** `journald` (`256M`, `SystemKeepFree=512M`, `7day`), `logrotate` для `kto-tune.log`, `antiscanner_update.log` и `kto-selfheal.log`, Docker `json-file` (`20m x 3`) для демона и существующего контейнера `remnanode`.
+- **Автовосстанавливающий watchdog (`kto-selfheal`, `opt_selfheal`):** запускается каждые 2 минуты по `kto-selfheal.timer` (`flock`, grace-период `60s`, лимит `2` рестарта за `15` минут на сервис + опциональные Telegram-алерты). Автоматически чинит дрейф часов (`chronyc makestep`), зависшие/упавшие `remnanode` и `caddy-selfsteal` (с возвратом `rw-core nice -5`), слетевшие `nftables` (`kto_lo_notrack`, `kto_antiscanner`), `kto-torrent-guard`, сброшенный `qdisc` (без перезаписи `htb`), переполнение `/` (`>=85%`), зависший `update-antiscanner.sh`, упавший `haproxy` / дрейф `KTO_RAW_OUT` fastpath, переполнение `conntrack` и упавшие юниты `systemd` — никогда не трогая SSH и не перезагружая хост.
 - **Авто-харденинг SelfSteal Caddy (`v2`):** таймауты (`read_header 3s`, `idle 5s`, `max_header_size 64KB`, автоапгрейд `v1`→`v2`), отключение CPU-затратного `encode gzip` и валидация `caddy validate` с откатом при ошибке.
 - **Аварийная очистка диска** (`emergency_storage_cleanup` / `disk-clean`) с защитой живых сокетов `systemd-private-*` и `ssh-*`.
 
@@ -193,6 +194,8 @@ flowchart LR
 | `settings` | — | Меню системы и SSH |
 | `nic-tune` | `opt-nic` | Настройка NIC: RPS/RFS, `mq`/`fq`, `txqueuelen`, ring buffers, `r8169` NAPI, bare-metal C-states и loopback `NOTRACK` |
 | `service-priority` | `remna-priority`, `opt-priority` | Приоритет `nice -5` для `rw-core` (с таймером 5 мин) и HAProxy |
+| `selfheal` | `self-heal`, `watchdog-heal` | Установка и включение watchdog-таймера `kto-selfheal` (каждые 2 мин) |
+| `selfheal-status` / `selfheal-run` | `self-heal-status`, `self-heal-run` | Просмотр статуса / ручной прогон `kto-selfheal` (поддерживает `--dry-run`) |
 | `conntrack-fix` | `fix-conntrack`, `conntrack-optimize` | Увеличение таблицы conntrack без сброса соединений |
 | `zram` | `memory-guard` | Установка и активация ZRAM swap |
 | `dns` | `dns-guard` | Проверка и настройка резервного DNS |
@@ -301,6 +304,7 @@ flowchart LR
 | `KTO_LO_NOTRACK` | `1` | Включать `CT --notrack` на интерфейсе `lo` через `nftables` (`0` — отключить) |
 | `KTO_DISABLE_DEEP_CSTATES` | `1` | Отключать глубокие C-states (`>=100us`) на физических серверах (`0` — отключить) |
 | `KTO_SERVICE_PRIORITY` | `1` | Удерживать `rw-core` / HAProxy на `nice -5` (`0` — отключить) |
+| `KTO_SELFHEAL` | `1` | Автоматически устанавливать и включать `kto-selfheal.timer` в `optimize` (`0` — отключить) |
 | `KTO_NOATIME_ROOT` / `KTO_DISABLE_BLOAT` | `1` / `1` | Включать `noatime` на `/` и маскировать лишние фоновые сервисы |
 | `KTO_UFW_LOGGING` | `off` | Режим логирования UFW (`off` защищает `/var/log/ufw.log` от переполнения) |
 | `KTO_SWAPFILE_FALLBACK` | `1` | Создавать резервный `/swapfile`, если ZRAM недоступен (`0` — отключить) |
@@ -338,6 +342,7 @@ flowchart LR
 | [`scripts/check.sh`](scripts/check.sh) | Проверка синтаксиса всех `.sh`/`.py` и запуск всех unit-тестов |
 | [`scripts/install-torrent-guard.sh`](scripts/install-torrent-guard.sh), [`scripts/kto-torrent-guard.py`](scripts/kto-torrent-guard.py), [`scripts/tune-torrent-capture.py`](scripts/tune-torrent-capture.py) | Двухслойный блокировщик торрентов (kernel `nftables` + `nDPId`) |
 | [`scripts/kto-haproxy-bandwidth.sh`](scripts/kto-haproxy-bandwidth.sh), [`scripts/kto-haproxy-guard.sh`](scripts/kto-haproxy-guard.sh) | Per-IP шейпер HAProxy (`HTB + IFB + fq_codel`) и self-healing watchdog |
+| [`scripts/kto-selfheal.py`](scripts/kto-selfheal.py) | Автовосстанавливающий watchdog флота (`kto-selfheal.timer`, 7 проверок, anti-flap, Telegram-алерты) |
 | [`scripts/kto-mobile443.sh`](scripts/kto-mobile443.sh) | Режим «Только LTE» с проверкой SHA-256 и fail-open |
 | [`scripts/kto-additional-ips.sh`](scripts/kto-additional-ips.sh), [`scripts/kto-remnawave-egress.sh`](scripts/kto-remnawave-egress.sh) | Управление дополнительными IPv4 (`/32`) и исходящим IP Remnawave |
 | [`scripts/kto-bypass-node.sh`](scripts/kto-bypass-node.sh), [`scripts/kto-nginx.py`](scripts/kto-nginx.py) | Установщик ноды обходов и мастер Nginx WS+TLS |
@@ -349,7 +354,7 @@ flowchart LR
 
 ## 🧪 Тестирование
 
-В репозитории **23 тестовых модуля (528 unit-тестов)**, проверяющих профили, оптимизации, GCloud-защиту, HAProxy, Nginx, Torrent Guard, SSH-мастера, коллектор, биллинг и мониторинг прокси.
+В репозитории **24 тестовых модуля (539 unit-тестов)**, проверяющих профили, оптимизации, self-heal watchdog, GCloud-защиту, HAProxy, Nginx, Torrent Guard, SSH-мастера, коллектор, биллинг и мониторинг прокси.
 
 ```bash
 bash scripts/check.sh

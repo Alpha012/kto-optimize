@@ -44,8 +44,8 @@ class CleanupFixesTests(unittest.TestCase):
     def test_version_pinned_and_build_v370_synced(self):
         self.assertIn('SCRIPT_VERSION="1.4.8.8"', KTO)
         self.assertNotIn("1.4.8.10", KTO)
-        self.assertIn('SCRIPT_BUILD="v370"', KTO)
-        self.assertIn('KTO_HAPROXY_FIREWALL_BUILD="v370"', KTO)
+        self.assertIn('SCRIPT_BUILD="v371"', KTO)
+        self.assertIn('KTO_HAPROXY_FIREWALL_BUILD="v371"', KTO)
         self.assertNotIn("v349", KTO)
         self.assertNotIn("v360", KTO)
 
