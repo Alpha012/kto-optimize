@@ -476,27 +476,127 @@ class SystemAdapter:
         if self.dry_run:
             return True, "dry-run"
         url = f"https://api.telegram.org/bot{token}/sendMessage"
-        payload = json.dumps(
-            {
-                "chat_id": chat_id,
-                "text": text,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-            },
-            ensure_ascii=False,
-        ).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
+
+        def _post(body_text: str) -> None:
+            payload = json.dumps(
+                {
+                    "chat_id": chat_id,
+                    "text": body_text,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 resp.read(256)
-                return True, "ok"
+
+        try:
+            _post(text)
+            return True, "ok"
         except (urllib.error.URLError, OSError, ValueError) as exc:
+            if "<tg-emoji" in text:
+                try:
+                    _post(strip_tg_emoji_tags(text))
+                    return True, "ok-plain-fallback"
+                except (urllib.error.URLError, OSError, ValueError) as exc2:
+                    return False, str(exc2)
             return False, str(exc)
+
+
+# Verified Telegram Premium custom emoji IDs (synced with kto_emoji THEME_MIX + FlagsEmoji)
+TG_CUSTOM_EMOJI: Dict[str, Tuple[str, str]] = {
+    "shield": ("5285367689097811619", "🛡"),
+    "wrench": ("5285412361052660353", "🔧"),
+    "siren": ("5395695537687123235", "🚨"),
+    "warn": ("5447644880824181073", "⚠️"),
+    "ok": ("5427009714745517609", "✅"),
+    "red_dot": ("5411225014148014586", "🔴"),
+    "green_dot": ("5416081784641168838", "🟢"),
+    "bolt": ("5456140674028019486", "⚡"),
+    "clock": ("5382194935057372936", "⏱"),
+    "server": ("6019096215201784210", "🖥"),
+    "globe": ("5447410659077661506", "🌐"),
+    "disk": ("5877485980901971030", "💾"),
+    "radar": ("5321141214735508486", "📡"),
+    "lock": ("5296369303661067030", "🔒"),
+    "gear": ("5341715473882955310", "⚙️"),
+    "refresh": ("5264727218734524899", "🔄"),
+    "fire": ("5222148368955877900", "🔥"),
+    "info": ("5334544901428229844", "ℹ️"),
+    "rocket": ("5445284980978621387", "🚀"),
+    "sparkles": ("5325547803936572038", "✨"),
+}
+
+TG_FLAG_EMOJI: Dict[str, str] = {
+    "🇫🇮": "5404854954877794218",
+    "🇩🇪": "5409324508299405361",
+    "🇳🇱": "5411462040508179549",
+    "🇨🇿": "5449806048237988326",
+    "🇮🇱": "5334541821936676295",
+    "🇺🇦": "5445118241758257251",
+    "🇱🇹": "5408945739428537525",
+    "🇱🇻": "5271622977706802760",
+    "🇨🇭": "5471897070791047022",
+    "🇰🇿": "5228885231318088701",
+    "🇯🇵": "5460965305280899224",
+    "🇺🇸": "5474446335744680905",
+    "🇷🇺": "5398017006165305287",
+    "🇬🇧": "5458416160586342331",
+    "🇸🇪": "5370994137090767066",
+    "🇵🇱": "5411521663244184810",
+    "🇹🇷": "5229155784192965272",
+    "🇫🇷": "5467600364033286654",
+    "🇸🇬": "5411082949514765841",
+    "🇰🇷": "5460922127974672624",
+    "🌉": "5321141214735508486",  # eRadarr glowing green radar for bridges
+}
+
+CHECK_META: Dict[str, Tuple[str, str]] = {
+    "clock": ("clock", "Время · chrony"),
+    "containers": ("server", "Контейнеры VPN"),
+    "network": ("globe", "Сеть и nftables"),
+    "security": ("lock", "Защита"),
+    "antiscanner": ("shield", "AntiScanner"),
+    "haproxy": ("radar", "HAProxy и Fastpath"),
+    "disk": ("disk", "Диск /"),
+    "conntrack": ("bolt", "Conntrack"),
+    "systemd": ("gear", "Systemd"),
+    "priority": ("bolt", "Приоритет CPU"),
+}
+
+_STRIP_TG_EMOJI_RE = re.compile(r"<tg-emoji\b[^>]*>(.*?)</tg-emoji>", flags=re.DOTALL)
+
+
+def strip_tg_emoji_tags(text: str) -> str:
+    return _STRIP_TG_EMOJI_RE.sub(r"\1", str(text or ""))
+
+
+def tg_em(name: str, premium: bool = True) -> str:
+    eid, fallback = TG_CUSTOM_EMOJI.get(name, ("", "•"))
+    if premium and eid:
+        return f'<tg-emoji emoji-id="{eid}">{fallback}</tg-emoji>'
+    return fallback
+
+
+def enhance_node_name_html(name: str, premium: bool = True) -> str:
+    escaped = html_escape(name)
+    if not premium:
+        return escaped
+    for raw_em, eid in TG_FLAG_EMOJI.items():
+        if raw_em in escaped:
+            escaped = escaped.replace(raw_em, f'<tg-emoji emoji-id="{eid}">{raw_em}</tg-emoji>')
+    return escaped
+
+
+def format_event_summary_html(summary: str) -> str:
+    escaped = html_escape(summary)
+    return escaped.replace(" -&gt; ", " → ")
 
 
 def html_escape(text: str) -> str:
@@ -545,6 +645,8 @@ class SelfHealEngine:
         self.haproxy_guard_script = cfg.get("HAPROXY_GUARD_SCRIPT") or DEFAULT_HAPROXY_GUARD_SCRIPT
         self.tg_bot_token = (cfg.get("TG_BOT_TOKEN") or "").strip()
         self.tg_chat_id = (cfg.get("TG_CHAT_ID") or "").strip()
+        self.tg_premium_emoji = parse_bool(cfg.get("TG_PREMIUM_EMOJI"), default=True)
+        self.tg_tz_offset_hours = parse_int(cfg.get("TG_TZ_OFFSET_HOURS"), 3)
         self.ignore_failed_units = {
             u.strip() for u in (cfg.get("IGNORE_FAILED_UNITS") or "").split(",") if u.strip()
         }
@@ -1278,6 +1380,70 @@ class SelfHealEngine:
         sent[key] = now
         return True
 
+    def _format_local_time(self) -> str:
+        tz = datetime.timezone(datetime.timedelta(hours=self.tg_tz_offset_hours))
+        dt = datetime.datetime.fromtimestamp(self.sys.now(), tz=tz)
+        tz_label = "МСК" if self.tg_tz_offset_hours == 3 else f"UTC{self.tg_tz_offset_hours:+d}"
+        return f"{dt.strftime('%H:%M:%S')} {tz_label}"
+
+    def _format_role_label(self) -> str:
+        if self.machine_mode == "whitelist":
+            return "Мост HAProxy"
+        if self.machine_mode == "panel":
+            return "Панель"
+        if self.node_profile:
+            return f"Нода VPN ({self.node_profile})"
+        return "Нода VPN"
+
+    def _build_telegram_alert(self, events: Sequence[Event]) -> str:
+        prem = self.tg_premium_emoji
+        has_crit = any(ev.severity == "critical" for ev in events)
+        has_warn = any(ev.severity == "warn" for ev in events)
+        if has_crit:
+            header = f"{tg_em('siren', prem)} <b>SelfHeal · Критический алерт</b>  #selfheal_crit"
+            footer = f"<i>{tg_em('fire', prem)} Требуется ручная проверка · anti-flap защищает от цикла рестартов</i>"
+        elif has_warn:
+            header = f"{tg_em('warn', prem)} <b>SelfHeal · Предупреждение</b>  #selfheal_warn"
+            footer = f"<i>{tg_em('bolt', prem)} Проверь ноду при возможности · повтор через {self.alert_cooldown_sec // 60} мин</i>"
+        else:
+            header = f"{tg_em('wrench', prem)} <b>SelfHeal · Автофикс</b>  #selfheal_fix"
+            footer = f"<i>{tg_em('shield', prem)} Автоматика отработала штатно · вмешательство не требуется</i>"
+
+        node_html = enhance_node_name_html(self.node_name, prem)
+        ip_part = f" · <code>{html_escape(self.node_ip)}</code>" if self.node_ip else ""
+        role_html = html_escape(self._format_role_label())
+        time_html = html_escape(self._format_local_time())
+
+        sev_icon = {
+            "fixed": tg_em("ok", prem),
+            "critical": tg_em("red_dot", prem),
+            "warn": tg_em("warn", prem),
+            "info": tg_em("info", prem),
+        }
+
+        block_lines: List[str] = []
+        for idx, ev in enumerate(events):
+            cat_em_key, cat_title = CHECK_META.get(ev.check, ("gear", ev.check))
+            s_ic = sev_icon.get(ev.severity, "•")
+            c_ic = tg_em(cat_em_key, prem)
+            if idx > 0:
+                block_lines.append("")
+            block_lines.append(f"{s_ic} {c_ic} <b>{html_escape(cat_title)}</b>")
+            block_lines.append(f"└ {format_event_summary_html(ev.summary)}")
+
+        blockquote = "<blockquote>" + "\n".join(block_lines) + "</blockquote>"
+        lines = [
+            header,
+            "",
+            f"{tg_em('server', prem)} <b>Сервер:</b> <b>{node_html}</b>{ip_part}",
+            f"{tg_em('gear', prem)} <b>Роль:</b> <code>{role_html}</code>  ·  {tg_em('clock', prem)} <code>{time_html}</code>",
+            "",
+            blockquote,
+            "",
+            footer,
+        ]
+        return "\n".join(lines)
+
     def _flush_telegram(self) -> None:
         if not (self.tg_bot_token and self.tg_chat_id):
             return
@@ -1291,23 +1457,7 @@ class SelfHealEngine:
         if not to_send:
             return
 
-        has_crit = any(ev.severity == "critical" for ev in to_send)
-        has_warn = any(ev.severity == "warn" for ev in to_send)
-        if has_crit:
-            header = "🚨 <b>SelfHeal · Критический алерт</b>"
-        elif has_warn:
-            header = "⚠️ <b>SelfHeal · Предупреждение</b>"
-        else:
-            header = "🛠 <b>SelfHeal · Автофикс</b>"
-
-        ip_part = f" (<code>{html_escape(self.node_ip)}</code>)" if self.node_ip else ""
-        lines = [f"{header}", f"Нода: <b>{html_escape(self.node_name)}</b>{ip_part}", ""]
-        icon_map = {"fixed": "✅", "critical": "🔴", "warn": "⚠️", "info": "ℹ️"}
-        for ev in to_send:
-            ic = icon_map.get(ev.severity, "•")
-            lines.append(f"{ic} <b>{html_escape(ev.check)}</b>: {html_escape(ev.summary)}")
-        msg = "\n".join(lines)
-
+        msg = self._build_telegram_alert(to_send)
         ok, detail = self.sys.send_telegram(self.tg_bot_token, self.tg_chat_id, msg)
         if not ok:
             self._log("WARN", f"telegram send failed: {detail}")
@@ -1338,11 +1488,27 @@ class SelfHealEngine:
     def send_test_alert(self) -> Tuple[bool, str]:
         if not (self.tg_bot_token and self.tg_chat_id):
             return False, "TG_BOT_TOKEN or TG_CHAT_ID not configured"
-        ip_part = f" (<code>{html_escape(self.node_ip)}</code>)" if self.node_ip else ""
-        msg = (
-            f"🛡 <b>SelfHeal {SELFHEAL_BUILD} активирован</b>\n"
-            f"Нода: <b>{html_escape(self.node_name)}</b>{ip_part}\n"
-            f"Режим: <code>{html_escape(self.machine_mode)}</code> · проверки каждые 2 мин"
+        prem = self.tg_premium_emoji
+        node_html = enhance_node_name_html(self.node_name, prem)
+        ip_part = f" · <code>{html_escape(self.node_ip)}</code>" if self.node_ip else ""
+        role_html = html_escape(self._format_role_label())
+        time_html = html_escape(self._format_local_time())
+        msg = "\n".join(
+            [
+                f"{tg_em('shield', prem)} <b>SelfHeal · Диагностика связи</b>  #selfheal_ok",
+                "",
+                f"{tg_em('server', prem)} <b>Сервер:</b> <b>{node_html}</b>{ip_part}",
+                f"{tg_em('gear', prem)} <b>Роль:</b> <code>{role_html}</code>  ·  {tg_em('clock', prem)} <code>{time_html}</code>",
+                "",
+                "<blockquote>"
+                f"{tg_em('green_dot', prem)} <b>Статус:</b> активен (<code>{SELFHEAL_BUILD}</code>)\n"
+                f"{tg_em('refresh', prem)} <b>Интервал:</b> каждые <code>2 мин</code>\n"
+                f"{tg_em('fire', prem)} <b>Anti-flap:</b> макс. <code>{self.max_actions}</code> рестарта / <code>{self.action_window_sec // 60} мин</code>\n"
+                f"{tg_em('lock', prem)} <b>Защита:</b> SSH и ребут хоста заблокированы на уровне кода"
+                "</blockquote>",
+                "",
+                f"<i>{tg_em('sparkles', prem)} Уведомления настроены · канал готов к работе</i>",
+            ]
         )
         return self.sys.send_telegram(self.tg_bot_token, self.tg_chat_id, msg)
 

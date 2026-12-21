@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/build-v371-10b981?style=flat" alt="Build v371">
   <img src="https://img.shields.io/badge/OS-Ubuntu%20%7C%20Debian-E95420?style=flat&logo=ubuntu&logoColor=white" alt="Ubuntu / Debian">
   <img src="https://img.shields.io/badge/runtime-Bash%204%2B%20%7C%20Python%203-3776AB?style=flat&logo=gnubash&logoColor=white" alt="Bash + Python 3">
-  <img src="https://img.shields.io/badge/tests-539%20passing-22c55e?style=flat" alt="539 unit tests">
+  <img src="https://img.shields.io/badge/tests-540%20passing-22c55e?style=flat" alt="540 unit tests">
 </p>
 
 <p>
@@ -354,7 +354,7 @@ flowchart LR
 
 ## 🧪 Тестирование
 
-В репозитории **24 тестовых модуля (539 unit-тестов)**, проверяющих профили, оптимизации, self-heal watchdog, GCloud-защиту, HAProxy, Nginx, Torrent Guard, SSH-мастера, коллектор, биллинг и мониторинг прокси.
+В репозитории **24 тестовых модуля (540 unit-тестов)**, проверяющих профили, оптимизации, self-heal watchdog, GCloud-защиту, HAProxy, Nginx, Torrent Guard, SSH-мастера, коллектор, биллинг и мониторинг прокси.
 
 ```bash
 bash scripts/check.sh

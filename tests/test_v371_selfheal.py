@@ -530,6 +530,39 @@ class V371SelfHealEngineTests(unittest.TestCase):
         engine._flush_telegram()
         self.assertEqual(len(fake.tg_messages), 1)
 
+    def test_telegram_card_uses_premium_emoji_flags_blockquote_and_plain_fallback(self):
+        fake = FakeSystem()
+        engine, _ = self._make_engine(
+            fake,
+            {"NODE_NAME": "🇩🇪 Германия", "NODE_IP": "5.231.45.21", "NODE_PROFILE": "reality"},
+        )
+        engine._add_event("clock", "fixed", "Синхронизированы часы: дрейф -95400.0s -> +0.001s")
+        engine._flush_telegram()
+        self.assertEqual(len(fake.tg_messages), 1)
+        html_msg = fake.tg_messages[0][2]
+        self.assertIn('<tg-emoji emoji-id="5285412361052660353">🔧</tg-emoji>', html_msg)
+        self.assertIn('<tg-emoji emoji-id="5409324508299405361">🇩🇪</tg-emoji>', html_msg)
+        self.assertIn("<blockquote>", html_msg)
+        self.assertIn("Время · chrony", html_msg)
+        self.assertIn("-95400.0s → +0.001s", html_msg)
+        self.assertIn("#selfheal_fix", html_msg)
+
+        # Plain-emoji mode (TG_PREMIUM_EMOJI=0) and strip helper
+        plain_stripped = sh.strip_tg_emoji_tags(html_msg)
+        self.assertNotIn("<tg-emoji", plain_stripped)
+        self.assertIn("🇩🇪", plain_stripped)
+        self.assertIn("🔧", plain_stripped)
+
+        fake2 = FakeSystem()
+        engine_plain, _ = self._make_engine(
+            fake2,
+            {"NODE_NAME": "🌉 Мост BR-80.93", "MACHINE_MODE": "whitelist", "TG_PREMIUM_EMOJI": "0"},
+        )
+        engine_plain.send_test_alert()
+        self.assertEqual(len(fake2.tg_messages), 1)
+        self.assertNotIn("<tg-emoji", fake2.tg_messages[0][2])
+        self.assertIn("Мост HAProxy", fake2.tg_messages[0][2])
+
 
 @unittest.skipUnless(BASH, "bash is unavailable")
 class V371OptSelfHealBashTests(unittest.TestCase):
