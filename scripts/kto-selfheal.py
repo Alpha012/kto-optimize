@@ -55,6 +55,8 @@ DEFAULT_HAPROXY_GUARD_SCRIPT = "/usr/local/sbin/kto-haproxy-guard"
 DEFAULT_ACTION_WINDOW_SEC = 900
 DEFAULT_MAX_ACTIONS_PER_WINDOW = 2
 DEFAULT_ALERT_COOLDOWN_SEC = 1800
+DEFAULT_WARN_COOLDOWN_SEC = 21600
+DEFAULT_CRIT_COOLDOWN_SEC = 3600
 DEFAULT_CONTAINER_GRACE_SEC = 60
 DEFAULT_STREAK_THRESHOLD = 2
 DEFAULT_CLOCK_DRIFT_SEC = 10.0
@@ -78,6 +80,13 @@ KTO_RECOVERABLE_ONESHOT_UNITS = frozenset(
         "kto-remna-priority.service",
         "kto-ssh-firewall-guard.service",
         "antiscanner-update.service",
+    }
+)
+
+BENIGN_ONLINE_WAIT_UNITS = frozenset(
+    {
+        "systemd-networkd-wait-online.service",
+        "NetworkManager-wait-online.service",
     }
 )
 
@@ -628,6 +637,8 @@ class SelfHealEngine:
         self.action_window_sec = max(60, parse_int(cfg.get("ACTION_WINDOW_SEC"), DEFAULT_ACTION_WINDOW_SEC))
         self.max_actions = max(1, parse_int(cfg.get("MAX_ACTIONS_PER_WINDOW"), DEFAULT_MAX_ACTIONS_PER_WINDOW))
         self.alert_cooldown_sec = max(60, parse_int(cfg.get("ALERT_COOLDOWN_SEC"), DEFAULT_ALERT_COOLDOWN_SEC))
+        self.warn_cooldown_sec = max(60, parse_int(cfg.get("WARN_COOLDOWN_SEC"), DEFAULT_WARN_COOLDOWN_SEC))
+        self.crit_cooldown_sec = max(60, parse_int(cfg.get("CRIT_COOLDOWN_SEC"), DEFAULT_CRIT_COOLDOWN_SEC))
         self.container_grace_sec = max(10, parse_int(cfg.get("CONTAINER_GRACE_SEC"), DEFAULT_CONTAINER_GRACE_SEC))
         self.streak_threshold = max(1, parse_int(cfg.get("STREAK_THRESHOLD"), DEFAULT_STREAK_THRESHOLD))
         self.clock_drift_sec = max(2.0, parse_float(cfg.get("CLOCK_DRIFT_SEC"), DEFAULT_CLOCK_DRIFT_SEC))
@@ -1346,6 +1357,21 @@ class SelfHealEngine:
                 )
                 continue
 
+            if unit in BENIGN_ONLINE_WAIT_UNITS:
+                has_default_route = True
+                if self.sys.which("ip"):
+                    rt = self.sys.run(["ip", "-4", "route", "show", "default"], timeout=5)
+                    has_default_route = rt.rc == 0 and bool(parse_default_iface(rt.stdout))
+                if has_default_route:
+                    self.sys.run(["systemctl", "reset-failed", unit], timeout=8, mutating=True)
+                    self._add_event(
+                        "systemd",
+                        "info",
+                        f"Сброшен безобидный таймаут {unit} (сеть и default route активны)",
+                        notify=False,
+                    )
+                    continue
+
             if unit in KTO_RECOVERABLE_ONESHOT_UNITS:
                 if self._guard_action(f"retry:{unit}", "systemd", unit):
                     r = self.sys.run(["systemctl", "start", unit], timeout=25, mutating=True)
@@ -1367,18 +1393,36 @@ class SelfHealEngine:
                 f"Обнаружены упавшие systemd-юниты: {units_str}",
                 alert_key=f"failed_units:{units_str}",
             )
+        else:
+            sent = self.state.get("alert_sent_at")
+            if isinstance(sent, dict):
+                for k in [key for key in sent if key.startswith("failed_units:")]:
+                    del sent[k]
 
     # ------------------------------------------------------------------
     # Notifications & orchestration
     # ------------------------------------------------------------------
-    def _should_notify(self, key: str) -> bool:
+    def _cooldown_for_severity(self, severity: str) -> int:
+        if severity == "warn":
+            return self.warn_cooldown_sec
+        if severity == "critical":
+            return self.crit_cooldown_sec
+        return self.alert_cooldown_sec
+
+    def _should_notify(self, key: str, severity: str = "fixed") -> bool:
         now = self.sys.now()
         sent = self.state.setdefault("alert_sent_at", {})
         last_ts = float(sent.get(key, 0.0))
-        if (now - last_ts) < self.alert_cooldown_sec:
+        cooldown = self._cooldown_for_severity(severity)
+        if (now - last_ts) < cooldown:
             return False
         sent[key] = now
         return True
+
+    def _format_cooldown_label(self, sec: int) -> str:
+        if sec >= 3600 and sec % 3600 == 0:
+            return f"{sec // 3600} ч"
+        return f"{max(1, sec // 60)} мин"
 
     def _format_local_time(self) -> str:
         tz = datetime.timezone(datetime.timedelta(hours=self.tg_tz_offset_hours))
@@ -1404,7 +1448,7 @@ class SelfHealEngine:
             footer = f"<i>{tg_em('fire', prem)} Требуется ручная проверка · anti-flap защищает от цикла рестартов</i>"
         elif has_warn:
             header = f"{tg_em('warn', prem)} <b>SelfHeal · Предупреждение</b>  #selfheal_warn"
-            footer = f"<i>{tg_em('bolt', prem)} Проверь ноду при возможности · повтор через {self.alert_cooldown_sec // 60} мин</i>"
+            footer = f"<i>{tg_em('bolt', prem)} Проверь ноду при возможности · повтор через {self._format_cooldown_label(self.warn_cooldown_sec)}</i>"
         else:
             header = f"{tg_em('wrench', prem)} <b>SelfHeal · Автофикс</b>  #selfheal_fix"
             footer = f"<i>{tg_em('shield', prem)} Автоматика отработала штатно · вмешательство не требуется</i>"
@@ -1452,7 +1496,7 @@ class SelfHealEngine:
             if not ev.notify:
                 continue
             key = ev.alert_key or f"{ev.check}:{ev.severity}"
-            if self._should_notify(key):
+            if self._should_notify(key, ev.severity):
                 to_send.append(ev)
         if not to_send:
             return

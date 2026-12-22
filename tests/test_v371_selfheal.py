@@ -505,9 +505,17 @@ class V371SelfHealEngineTests(unittest.TestCase):
 
         def handler(cmd):
             if cmd == ("systemctl", "--failed", "--no-legend", "--plain"):
-                return sh.CmdResult(0, "fwupd-refresh.service loaded failed failed\nweird-app.service loaded failed failed\n", "")
+                return sh.CmdResult(
+                    0,
+                    "fwupd-refresh.service loaded failed failed\n"
+                    "systemd-networkd-wait-online.service loaded failed failed\n"
+                    "weird-app.service loaded failed failed\n",
+                    "",
+                )
             if cmd == ("systemctl", "show", "fwupd.service", "-p", "LoadState", "--value"):
                 return sh.CmdResult(0, "masked\n", "")
+            if cmd == ("ip", "-4", "route", "show", "default"):
+                return sh.CmdResult(0, "default via 1.2.3.1 dev ens3\n", "")
             return None
 
         fake.cmd_handler = handler
@@ -520,11 +528,15 @@ class V371SelfHealEngineTests(unittest.TestCase):
         self.assertIn(("systemctl", "mask", "fwupd-refresh.timer"), cmds)
         self.assertIn(("systemctl", "mask", "fwupd-refresh.service"), cmds)
         self.assertIn(("systemctl", "reset-failed", "fwupd-refresh.service"), cmds)
+        self.assertIn(("systemctl", "reset-failed", "systemd-networkd-wait-online.service"), cmds)
         self.assertEqual(len(fake.tg_messages), 1)
         self.assertIn("weird-app.service", fake.tg_messages[0][2])
+        self.assertNotIn("systemd-networkd-wait-online.service", fake.tg_messages[0][2])
+        self.assertIn("6 ч", fake.tg_messages[0][2])
 
-        # Second run 60s later -> Telegram alert suppressed by cooldown
-        fake.clock += 60.0
+        # Second run 2 hours later (conntrack back to normal) -> warn alert still suppressed by 6h cooldown
+        fake.files["/fakeproc/sys/net/netfilter/nf_conntrack_count"] = "10000\n"
+        fake.clock += 7200.0
         engine.events.clear()
         engine.check_conntrack_and_failed_units()
         engine._flush_telegram()
