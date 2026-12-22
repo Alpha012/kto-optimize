@@ -542,6 +542,28 @@ class V371SelfHealEngineTests(unittest.TestCase):
         engine._flush_telegram()
         self.assertEqual(len(fake.tg_messages), 1)
 
+    def test_stuck_elapsed_kto_timer_is_restarted_automatically(self):
+        fake = FakeSystem()
+
+        def handler(cmd):
+            if cmd == ("systemctl", "is-enabled", "kto-stats-push.timer"):
+                return sh.CmdResult(0, "enabled\n", "")
+            if cmd == ("systemctl", "show", "kto-stats-push.timer", "-p", "SubState", "--value"):
+                return sh.CmdResult(0, "elapsed\n", "")
+            if cmd[:2] == ("systemctl", "is-enabled"):
+                return sh.CmdResult(1, "not-found\n", "")
+            if cmd == ("systemctl", "--failed", "--no-legend", "--plain"):
+                return sh.CmdResult(0, "", "")
+            return None
+
+        fake.cmd_handler = handler
+        engine, _ = self._make_engine(fake, {"MACHINE_MODE": "whitelist"})
+        engine.check_conntrack_and_failed_units()
+        cmds = [c for c, _ in fake.commands]
+        self.assertIn(("systemctl", "restart", "kto-stats-push.timer"), cmds)
+        self.assertEqual(engine.events[-1].severity, "fixed")
+        self.assertIn("kto-stats-push.timer", engine.events[-1].summary)
+
     def test_telegram_card_uses_premium_emoji_flags_blockquote_and_plain_fallback(self):
         fake = FakeSystem()
         engine, _ = self._make_engine(

@@ -17659,7 +17659,9 @@ Description=kto stats push timer
 
 [Timer]
 OnBootSec=20
+OnActiveSec=10s
 OnUnitActiveSec=${interval}s
+OnUnitInactiveSec=${interval}s
 AccuracySec=1s
 Unit=${STATS_PUSH_SERVICE}
 

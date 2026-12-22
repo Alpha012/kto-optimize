@@ -90,6 +90,13 @@ BENIGN_ONLINE_WAIT_UNITS = frozenset(
     }
 )
 
+KTO_WATCHED_TIMERS = (
+    "kto-stats-push.timer",
+    "kto-remna-priority.timer",
+    "kto-haproxy-guard.timer",
+    "kto-ssh-firewall-guard.timer",
+)
+
 SAFE_ROOT_QDISCS = frozenset({"fq", "htb", "cake", "noqueue", "clsact"})
 RESET_QDISCS = frozenset({"fq_codel", "pfifo_fast", "pfifo", "bfifo", "sfq"})
 VPN_CORE_PROCS = ("rw-core", "xray", "sing-box", "hysteria")
@@ -1331,9 +1338,22 @@ class SelfHealEngine:
                         alert_key="conntrack:crit",
                     )
 
-        # 7b. Failed systemd units
+        # 7b. Failed systemd units & stuck elapsed timers
         if not self.sys.which("systemctl"):
             return
+
+        for tmr in KTO_WATCHED_TIMERS:
+            if not self._systemd_is_enabled(tmr):
+                continue
+            st = self.sys.run(["systemctl", "show", tmr, "-p", "SubState", "--value"], timeout=5)
+            if st.rc == 0 and st.stdout.strip() == "elapsed":
+                if self._guard_action(f"restart:{tmr}", "systemd", tmr):
+                    r = self.sys.run(["systemctl", "restart", tmr], timeout=15, mutating=True)
+                    if r.rc == 0:
+                        self._add_event("systemd", "fixed", f"Реанимирован залипший таймер {tmr} (был active/elapsed)")
+                    else:
+                        self._add_event("systemd", "warn", f"Таймер {tmr} залип в elapsed и не перезапустился")
+
         res = self.sys.run(["systemctl", "--failed", "--no-legend", "--plain"], timeout=8)
         if res.rc != 0:
             return
